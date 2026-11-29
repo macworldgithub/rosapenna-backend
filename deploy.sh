@@ -264,6 +264,14 @@ has_certificate() {
     [[ -s $cert_dir/fullchain.pem && -s $cert_dir/privkey.pem ]]
 }
 
+probe_nginx() {
+    local hostname=$1 scheme=$2 port=$3 path=$4
+    # A graceful reload can return before the new workers accept connections.
+    curl -fsS --retry 5 --retry-all-errors --retry-delay 1 --max-time 5 \
+        --resolve "$hostname:$port:127.0.0.1" "$scheme://$hostname$path"
+    printf '\n'
+}
+
 if has_certificate; then
     install_nginx yes
 else
@@ -282,8 +290,9 @@ if ! has_certificate; then
         install_nginx yes
     else
         log "TLS pending. Point both $domain and $alias_domain to $server_ip, then rerun deploy.sh."
-        curl -fsS --max-time 5 --resolve "$domain:80:127.0.0.1" "http://$domain/health"
-        printf '\n'
+        for hostname in "$domain" "$alias_domain"; do
+            probe_nginx "$hostname" http 80 /health
+        done
         exit 0
     fi
 fi
@@ -304,7 +313,6 @@ if systemctl cat certbot.timer >/dev/null 2>&1; then
 fi
 
 for hostname in "$domain" "$alias_domain"; do
-    curl -fsS --max-time 10 --resolve "$hostname:443:127.0.0.1" "https://$hostname/ready"
-    printf '\n'
+    probe_nginx "$hostname" https 443 /ready
 done
 log "Deployed https://$domain and https://$alias_domain."
