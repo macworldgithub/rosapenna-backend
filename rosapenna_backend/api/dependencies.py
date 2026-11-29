@@ -1,4 +1,4 @@
-"""FastAPI dependencies for runtime-owned services."""
+﻿"""FastAPI dependencies for runtime-owned services."""
 
 import hashlib
 import re
@@ -384,6 +384,7 @@ def get_confirmation_coordinator(request: Request):
     from rosapenna_backend.services.email_delivery import (
         DisabledConfirmationTransport,
         RecordingConfirmationTransport,
+        build_confirmation_transport,
     )
     from rosapenna_backend.services.booking_confirmations import ConfirmationRuntimeContext
     from rosapenna_backend.config import settings as default_settings
@@ -399,7 +400,7 @@ def get_confirmation_coordinator(request: Request):
                 raise RuntimeError("N07 recording needs durable storage, a test run ID, and an explicit recording directory")
             transport = RecordingConfirmationTransport(recording_dir=recording_dir)
         else:
-            transport = DisabledConfirmationTransport()
+            transport = build_confirmation_transport(mode)
         coordinator = BookingConfirmationCoordinator(
             database=db,
             transport=transport,
@@ -420,6 +421,7 @@ def get_pre_arrival_service(request: Request):
     from rosapenna_backend.services.email_delivery import (
         DisabledConfirmationTransport,
         RecordingConfirmationTransport,
+        build_confirmation_transport,
     )
     from rosapenna_backend.config import settings as default_settings
     service = getattr(request.app.state, "pre_arrival_service", None)
@@ -434,7 +436,7 @@ def get_pre_arrival_service(request: Request):
                 raise RuntimeError("N08 recording needs durable storage, a test run ID, and an explicit recording directory")
             transport = RecordingConfirmationTransport(recording_dir=recording_dir)
         else:
-            transport = DisabledConfirmationTransport()
+            transport = build_confirmation_transport(mode)
         service = PreArrivalService(
             database=db,
             transport=transport,
@@ -442,6 +444,10 @@ def get_pre_arrival_service(request: Request):
             test_run_id=getattr(app_settings, "pre_arrival_test_run_id", None),
             mmb_gate=get_mmb_gate_service(request),
         )
+        if mode == "live" and db is not None:
+            from rosapenna_backend.services.pre_arrival_live import get_live_services
+
+            service.rooming_service = get_live_services(request)[0]
         bal_svc = getattr(request.app.state, "balance_payment_service", None)
         if bal_svc is not None:
             service.balance_service = bal_svc
@@ -474,6 +480,13 @@ def get_balance_payment_service(request: Request):
                 environment=getattr(app_settings, "environment", "test").strip().lower(),
                 property_id=getattr(app_settings, "balance_payment_property_id", "ROSA"),
                 test_run_id=getattr(app_settings, "balance_payment_test_run_id", None),
+            )
+        elif mode == "live":
+            from rosapenna_backend.integrations.payments.balance_gateway import PrommtBalanceGateway
+
+            gateway = PrommtBalanceGateway(
+                environment=getattr(app_settings, "environment", "production").strip().lower(),
+                property_id=getattr(app_settings, "balance_payment_property_id", "ROSA"),
             )
         else:
             gateway = DisabledBalanceGateway()

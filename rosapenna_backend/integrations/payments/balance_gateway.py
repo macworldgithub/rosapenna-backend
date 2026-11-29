@@ -324,3 +324,155 @@ class LocalBalanceGateway:
             is_test=True,
             test_run_id=self.test_run_id,
         )
+
+
+class PrommtBalanceGateway:
+    """Live Prommt gateway for balance links (N09).
+
+    - Creates a LINK payment request with externalId "BAL:<booking>:<payment_id>".
+    - A webhook is only a trigger. verify_event checks its HMAC signature, then re-reads the
+      request from Prommt's API; only that API answer becomes evidence. Only PAID_SUCCESS with
+      the exact amount and currency counts as completed.
+    Not exercised against live Prommt (owner instruction 2026-11-29: Prommt account is LIVE).
+    """
+
+    PAID = "PAID_SUCCESS"
+    FAILED = {"PAID_FAILED", "EXPIRED", "CANCELED", "CANCELLED"}
+
+    def __init__(self, client=None, environment: str = "production", property_id: str = "ROSA", link_days: int = 7):
+        from rosapenna_backend.integrations.prommt import PrommtClient
+
+        self.client = client or PrommtClient()
+        self.environment = environment.strip().lower()
+        self.property_id = property_id.strip().upper()
+        self.link_days = link_days
+
+    @staticmethod
+    def external_id(booking_reference: str, payment_id: str) -> str:
+        return f"BAL:{booking_reference}:{payment_id}"[:100]
+
+    def create_balance_request(
+        self,
+        booking_reference: str,
+        property_id: str,
+        amount: str,
+        currency: str,
+        payer_email: str,
+        payer_name: str,
+        booking_revision: int,
+        ledger_version: int,
+        accepted_snapshot_hash: str,
+        command_id: str,
+        idempotency_key: str,
+        now: Optional[dt.datetime] = None,
+    ) -> BalancePaymentRequestDoc:
+        from rosapenna_backend.integrations.prommt import PrommtError
+        from rosapenna_backend.integrations.prommt.schemas import PrommtCreatePaymentRequest
+
+        clock = now or _utc_now()
+        clean_amount = validate_price_string(amount)
+        clean_ref = booking_reference.strip().upper()
+        payment_id = f"pay_bal_{uuid.uuid4().hex[:12]}"
+        first, _, last = (payer_name or "").strip().partition(" ")
+        request = PrommtCreatePaymentRequest(
+            amount=float(clean_amount),
+            currency=currency.strip().upper(),
+            channel="LINK",
+            payer_email=payer_email,
+            payer_first_name=(first or "Guest")[:100],  # Prommt requires a first name (HTTP 412)
+            payer_last_name=(last or clean_ref)[:100],
+            description=f"Rosapenna Stay & Play balance {clean_ref}"[:250],
+            external_id=self.external_id(clean_ref, payment_id),
+        )
+        try:
+            created = self.client.create_payment_request(request)
+            url = created.payment_url or self.client.get_payment_link(created.resource_id)
+        except PrommtError as exc:
+            if getattr(exc, "status_code", None) in (408, 504):
+                raise BalanceGatewayTimeoutError("Prommt timed out creating the balance link") from None
+            raise BalanceGatewayError("Prommt could not create the balance link") from None
+        if not url or not url.startswith("https://"):
+            raise BalanceGatewayError("Prommt did not return a secure payment link")
+
+        return BalancePaymentRequestDoc(
+            payment_id=payment_id,
+            idempotency_key=idempotency_key,
+            command_id=command_id,
+            booking_reference=clean_ref,
+            property_id=property_id or self.property_id,
+            environment=self.environment,
+            booking_revision=booking_revision,
+            ledger_version=ledger_version,
+            accepted_snapshot_hash=accepted_snapshot_hash,
+            amount=clean_amount,
+            currency=currency.strip().upper(),
+            purpose="balance",
+            payer_email=payer_email,
+            payer_name=payer_name,
+            provider="prommt",
+            provider_account_id=f"prommt_{self.property_id.lower()}",
+            provider_request_id=created.resource_id,
+            hosted_url=url,
+            state="ready",
+            reason=None,
+            attempts=1,
+            created_at=clock,
+            expires_at=clock + dt.timedelta(days=self.link_days),
+            updated_at=clock,
+            is_test=False,
+            test_run_id=None,
+        )
+
+    def verify_event(self, raw_bytes: bytes, signature: str, secret: Optional[str] = None) -> VerifiedBalanceEvidence:
+        from rosapenna_backend.integrations.prommt import PrommtError
+        from rosapenna_backend.integrations.prommt.schemas import PrommtWebhookPayload
+
+        if not self.client.verify_webhook_signature(raw_bytes, signature or "", secret_override=secret):
+            raise BalanceGatewaySignatureError("Prommt webhook signature verification failed")
+        try:
+            payload = PrommtWebhookPayload.model_validate_json(raw_bytes)
+        except Exception as exc:
+            raise BalanceGatewaySignatureError("Malformed Prommt webhook") from exc
+        if not self.client.verify_timestamp(payload.timestamp):
+            raise BalanceGatewaySignatureError("Prommt webhook timestamp is outside the allowed window")
+
+        try:
+            details = self.client.get_payment_details(payload.resource_id)
+        except PrommtError as exc:
+            raise BalanceGatewayError("Prommt payment status could not be re-read") from exc
+
+        external = details.external_id or payload.external_id or ""
+        parts = external.split(":")
+        if len(parts) != 3 or parts[0] != "BAL":
+            raise BalanceGatewaySignatureError("Prommt request is not a Rosapenna balance payment")
+        _, booking_reference, payment_id = parts
+        status_raw = (details.status or "").upper()
+        status = "completed" if status_raw == self.PAID else "failed" if status_raw in self.FAILED else "pending"
+        if details.amount is None or not details.currency:
+            raise BalanceGatewaySignatureError("Prommt did not return the paid amount and currency")
+        try:
+            occurred = dt.datetime.fromisoformat(details.paid_at.replace("Z", "+00:00")) if details.paid_at else _utc_now()
+        except ValueError:
+            occurred = _utc_now()
+        if occurred.tzinfo is None:
+            occurred = occurred.replace(tzinfo=dt.timezone.utc)
+
+        return VerifiedBalanceEvidence(
+            receipt_id=f"rcpt_bal_{uuid.uuid4().hex[:12]}",
+            event_id=payload.event_id[:100],
+            transaction_id=(details.transaction_id or payload.resource_id)[:100],
+            payment_id=payment_id,
+            booking_reference=booking_reference,
+            property_id=self.property_id,
+            environment=self.environment,
+            purpose="balance",
+            amount=validate_price_string(f"{details.amount:.2f}"),
+            currency=details.currency.strip().upper(),
+            status=status,
+            occurred_at=occurred,
+            verified_at=_utc_now(),
+            evidence_source="prommt_verified",
+            raw_event_hash=hashlib.sha256(raw_bytes).hexdigest(),
+            is_test=False,
+            test_run_id=None,
+        )

@@ -8,6 +8,7 @@ truthful suppression, staff recovery, and bounded repair scans.
 from __future__ import annotations
 
 import datetime as dt
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 from decimal import Decimal
 import logging
 from pathlib import Path
@@ -109,6 +110,7 @@ class PreArrivalService:
         self.test_run_id = test_run_id
         self.mmb_gate = mmb_gate or MmbGateService(database=database)
         self.balance_service = balance_service
+        self.rooming_service = None  # LiveRooming in live mode: issues the rooming/caddy invite link
 
         self.reminders_col: Optional[Collection] = (
             database[reminders_collection_name] if database is not None else None
@@ -235,7 +237,9 @@ class PreArrivalService:
 
         milestones: List[Dict[str, Any]] = []
 
-        bal_due_date_str = (booking.arrival_date - dt.timedelta(days=policy.balance_due_lead_days)).isoformat()
+        bal_due_date_str = schedule_balance_due_date(
+            booking.arrival_date, booked_on=booking.confirmed_at, due_lead_days=policy.balance_due_lead_days
+        ).isoformat()
         bal_due_amount_str = f"{booking.balance_due:.2f}"
         rc_sched_date_str = (booking.arrival_date - dt.timedelta(days=policy.rooming_caddy_lead_days)).isoformat()
 
@@ -953,6 +957,17 @@ class PreArrivalService:
                     )
                     return self.get_job_by_id(job.reminder_id)
 
+            if job.reminder_type == "rooming_and_caddy" and self.rooming_service is not None:
+                import os
+
+                site = os.getenv("FRONTEND_BASE_URL", "").rstrip("/")
+                try:
+                    _, invite = self.rooming_service.issue_live_invite(clean_ref)
+                    if site.startswith("https://"):
+                        action_url = f"{site}/pre-arrival/rooming#invite={invite}"
+                except Exception as exc:
+                    logger.error("Rooming invite could not be issued for %s: %s", clean_ref, type(exc).__name__)
+
             try:
                 subject, plain, html_body, mime_bytes, msg_id, msg_hash = render_n08_pre_arrival_message(
                     booking=booking_input,
@@ -1029,11 +1044,14 @@ class PreArrivalService:
             )
 
         # 5. Map transport outcome to final state
-        final_state = outcome.state
+        # Transport states map onto job states; a permanent failure is never retried.
+        final_state = {"accepted_by_transport": "submitted", "permanent_failure": "failed"}.get(
+            outcome.state, outcome.state
+        )
         reason_code = outcome.error_code
 
         next_attempt_at: Optional[dt.datetime] = None
-        if final_state in ("retryable_failure", "failed"):
+        if outcome.state in ("retryable_failure", "failed"):
             final_state = "failed"
             # Exponential backoff: 1 min, 5 min, 30 min capped at 3 attempts
             delays = [1, 5, 30]

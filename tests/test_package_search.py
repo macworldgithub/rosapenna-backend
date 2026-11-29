@@ -173,6 +173,11 @@ class PackageSearchTests(unittest.TestCase):
             room_count=1,
             preferred_courses=[1, 3, 4],
         )
+        from rosapenna_backend.api.schemas.packages import UpdatePackageRulesRequest
+        self.service.update_rules(UpdatePackageRulesRequest(
+            actor="test", reason="mock room codes", effective_date=dt.date(2026, 1, 1),
+            category_buffers={"CLASSIC": 1, "DELUXE": 1},
+        ))
         res = self.service.search_stay_and_golf(req)
         self.assertEqual(res.status, "available")
         self.assertEqual(res.nights, 2)

@@ -149,7 +149,8 @@ async def handle_prommt_webhook(
     pricing_service: PackagePricingService = Depends(get_package_pricing_service),
 ):
     client = pricing_service.prommt_client
-    if not _prommt_test_enabled(pricing_service) or not client.settings.webhook_secret.get_secret_value():
+    live = _prommt_live_enabled(pricing_service)
+    if not (live or _prommt_test_enabled(pricing_service)) or not client.settings.webhook_secret.get_secret_value():
         raise HTTPException(status_code=503, detail="Provider payment webhook is disabled.")
 
     raw = bytearray()
@@ -164,8 +165,11 @@ async def handle_prommt_webhook(
         event = PrommtWebhookPayload.model_validate_json(body)
     except ValidationError:
         raise HTTPException(status_code=400, detail="Invalid Prommt event.") from None
-    if event.mode != "TEST" or event.type != "PAYMENT_REQUEST":
-        raise HTTPException(status_code=400, detail="Only Prommt TEST payment requests are accepted.")
+    expected_mode = "LIVE" if live else "TEST"
+    if event.mode != expected_mode or event.type != "PAYMENT_REQUEST":
+        raise HTTPException(status_code=400, detail=f"Only Prommt {expected_mode} payment requests are accepted.")
+    if (event.external_id or "").startswith("BAL:"):
+        return {"status": "ignored"}  # balance payments use /payments/prommt/events
     if not client.verify_timestamp(event.timestamp):
         raise HTTPException(status_code=400, detail="Prommt event timestamp is outside the accepted window.")
 
@@ -191,8 +195,9 @@ def reconcile_prommt_test_payment(
     pricing_service: PackagePricingService = Depends(get_package_pricing_service),
     owner_hash: Optional[str] = Depends(get_checkout_owner_hash),
 ):
-    if not _prommt_test_enabled(pricing_service) or pricing_service.settings.security_bypass_in_dev:
-        raise HTTPException(status_code=503, detail="Authenticated Prommt TEST recovery is disabled.")
+    enabled = _prommt_live_enabled(pricing_service) or _prommt_test_enabled(pricing_service)
+    if not enabled or pricing_service.settings.security_bypass_in_dev:
+        raise HTTPException(status_code=503, detail="Authenticated Prommt payment recovery is disabled.")
     if not checkout_owner_matches(pricing_service.get_payment_owner_hash(payment_id), owner_hash):
         raise HTTPException(status_code=404, detail="Not found")
     try:
@@ -205,6 +210,17 @@ def reconcile_prommt_test_payment(
         raise HTTPException(status_code=404, detail="Not found")
 
     return _finish_or_accept_pending(request, pricing_service, payment)
+
+
+def _prommt_live_enabled(pricing_service: PackagePricingService) -> bool:
+    settings = pricing_service.settings
+    return (
+        settings is not None
+        and settings.environment in {"staging", "production"}
+        and settings.payment_mode == "prommt_live"
+        and pricing_service.prommt_client.live_ready()
+        and pricing_service.payments_collection is not None
+    )
 
 
 def _prommt_test_enabled(pricing_service: PackagePricingService) -> bool:

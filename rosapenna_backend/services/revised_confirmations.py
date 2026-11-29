@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -71,7 +72,7 @@ class RevisedConfirmationService:
         arr_date = stay.arrival_date if stay else None
         bal_due_date = None
         if arr_date:
-            bal_due_date = arr_date - dt.timedelta(days=42)
+            bal_due_date = schedule_balance_due_date(arr_date)
 
         snapshot: Dict[str, Any] = {
             "booking_reference": clean_ref,

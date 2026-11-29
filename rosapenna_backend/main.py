@@ -1,4 +1,4 @@
-"""FastAPI application factory and shared service lifecycle."""
+﻿"""FastAPI application factory and shared service lifecycle."""
 
 from contextlib import asynccontextmanager
 
@@ -29,10 +29,13 @@ from rosapenna_backend.api.routes import (
     mmb_requests,
     packages,
     pre_arrival,
+    pre_arrival_live,
     revised_confirmations,
     rooms,
+    staff_auth,
     staff_operations,
     staff_recovery,
+    staff_reports,
     staff_requests,
 )
 from rosapenna_backend.config import settings, validate_security_settings
@@ -56,7 +59,7 @@ OPENAPI_TAGS = [
     {
         "name": "availability",
         "description": "Read-only endpoints for checking what tee times are open. "
-                       "Never touches the booking form — safe to call frequently.",
+                       "Never touches the booking form â€” safe to call frequently.",
     },
     {
         "name": "rooms",
@@ -183,6 +186,8 @@ def create_app() -> FastAPI:
     application.include_router(booking_operations.router)
     application.include_router(booking_confirmations.router)
     application.include_router(communications.router)
+    application.include_router(staff_auth.router)
+    application.include_router(staff_reports.router)
     application.include_router(staff_operations.router)
     application.include_router(mmb_auth.router)
     application.include_router(mmb_amendments.router)
@@ -195,6 +200,7 @@ def create_app() -> FastAPI:
     application.include_router(staff_requests.router)
     application.include_router(revised_confirmations.router)
     application.include_router(pre_arrival.router)
+    application.include_router(pre_arrival_live.router)
     application.include_router(mmb_history.router)
     application.include_router(staff_recovery.router)
     application.include_router(balance_payments.router)

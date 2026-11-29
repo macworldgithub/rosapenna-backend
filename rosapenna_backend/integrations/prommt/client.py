@@ -73,22 +73,50 @@ class PrommtClient:
     def __init__(self, settings: Optional[PrommtSettings] = None):
         self.settings = settings or PrommtSettings()
 
+    ORIGIN = "https://gw.prommt.com/api/v1"
+
+    def live_ready(self) -> bool:
+        """True only for the production live-deposit profile. Every live call checks this first."""
+        from rosapenna_backend.config import settings as app_settings
+
+        return (
+            app_settings.environment.strip().lower() in {"staging", "production"}
+            and app_settings.payment_mode.strip().lower() == "prommt_live"
+            and self.settings.mode == "LIVE"
+            and self.settings.allow_live_calls is True
+            and self.settings.base_url.rstrip("/") == self.ORIGIN
+            and bool(self.settings.api_key.get_secret_value().strip())
+        )
+
     def create_test_checkout_link(self, request: PrommtCreatePaymentRequest) -> PrommtPaymentRequestResponse:
         """Create a link-only request and verify the exact request appears in Prommt TEST."""
         from rosapenna_backend.config import settings as app_settings
 
-        origin = "https://gw.prommt.com/api/v1"
-        key = self.settings.api_key.get_secret_value().strip()
         if (
             app_settings.environment != "test"
             or app_settings.payment_mode != "prommt_test"
             or self.settings.mode != "TEST"
-            or self.settings.base_url.rstrip("/") != origin
-            or not key
-            or request.currency != "EUR"
-            or not request.external_id
+            or self.settings.base_url.rstrip("/") != self.ORIGIN
+            or not self.settings.api_key.get_secret_value().strip()
         ):
             raise PrommtError("Prommt test checkout is unavailable.", status_code=503)
+        return self._create_verified_link(request, "TEST")
+
+    def create_live_checkout_link(self, request: PrommtCreatePaymentRequest) -> PrommtPaymentRequestResponse:
+        """Create a real deposit link and verify the exact request appears in Prommt LIVE.
+
+        Refuses before any network call unless live_ready(). If Prommt does not list the new
+        request under mode=LIVE (for example the account is in TEST), the link is withheld.
+        """
+        if not self.live_ready():
+            raise PrommtError("Prommt live checkout is unavailable.", status_code=503)
+        return self._create_verified_link(request, "LIVE")
+
+    def _create_verified_link(self, request: PrommtCreatePaymentRequest, mode: str) -> PrommtPaymentRequestResponse:
+        origin = self.ORIGIN
+        key = self.settings.api_key.get_secret_value().strip()
+        if mode not in {"TEST", "LIVE"} or not key or request.currency != "EUR" or not request.external_id:
+            raise PrommtError("Prommt checkout is unavailable.", status_code=503)
 
         opener = urllib.request.build_opener(_NoRedirect())
         headers = {"Authorization": f"apikey {key}", "Accept": "application/json", "Content-Type": "application/json"}
@@ -115,21 +143,21 @@ class PrommtClient:
 
         try:
             created = PrommtPaymentRequestResponse.model_validate(call("/paymentrequests", json.dumps(payload).encode()))
-            records = call("/paymentrequests?mode=TEST").get("content", [])
+            records = call(f"/paymentrequests?mode={mode}").get("content", [])
             matching_records = [
                 record for record in records
                 if isinstance(record, dict) and record.get("id") == created.resource_id
                 and record.get("externalId") == request.external_id
             ]
             if len(matching_records) != 1:
-                raise PrommtError("Prommt did not verify this request as TEST. The link was withheld.")
+                raise PrommtError(f"Prommt did not verify this request as {mode}. The link was withheld.")
             record = matching_records[0]
             try:
                 amount_matches = Decimal(str(record.get("requestedAmount"))) == Decimal(str(request.amount))
             except InvalidOperation:
                 amount_matches = False
             if record.get("currency") != request.currency or not amount_matches:
-                raise PrommtError("Prommt TEST amount or currency did not match. The link was withheld.")
+                raise PrommtError(f"Prommt {mode} amount or currency did not match. The link was withheld.")
             resource = urllib.parse.quote(created.resource_id, safe="")
             url = created.payment_url or call(f"/paymentrequests/{resource}/link").get("url")
             parts = urllib.parse.urlsplit(url or "")
@@ -145,9 +173,9 @@ class PrommtClient:
         except PrommtError:
             raise
         except urllib.error.HTTPError as err:
-            raise PrommtError(f"Prommt TEST returned HTTP {err.code}. The link was withheld.") from None
+            raise PrommtError(f"Prommt {mode} returned HTTP {err.code}. The link was withheld.") from None
         except (ValueError, TypeError, AttributeError, urllib.error.URLError):
-            raise PrommtError("Prommt could not create or verify the test payment link.") from None
+            raise PrommtError("Prommt could not create or verify the payment link.") from None
 
     def create_payment_request(
         self,
@@ -268,6 +296,22 @@ class PrommtClient:
                 return PrommtPaymentDetailsResponse.model_validate(json.load(response))
         except (ValueError, urllib.error.URLError):
             raise PrommtError("Prommt TEST payment details could not be verified.") from None
+
+    def get_live_payment_details(self, payment_request_id: str) -> PrommtPaymentDetailsResponse:
+        """Read a LIVE request. Refuses before any network call unless live_ready()."""
+        if not self.live_ready():
+            raise PrommtError("Prommt live payment lookup is unavailable.", status_code=503)
+        key = self.settings.api_key.get_secret_value().strip()
+        resource = urllib.parse.quote(payment_request_id, safe="")
+        req = urllib.request.Request(
+            f"{self.ORIGIN}/paymentrequests/{resource}",
+            headers={"Authorization": f"apikey {key}", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=self.settings.timeout_seconds) as response:
+                return PrommtPaymentDetailsResponse.model_validate(json.load(response))
+        except (ValueError, urllib.error.URLError):
+            raise PrommtError("Prommt live payment details could not be verified.") from None
 
     def get_payment_details(self, payment_request_id: str) -> PrommtPaymentDetailsResponse:
         """Fetch payment request details from Prommt."""

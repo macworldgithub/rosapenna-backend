@@ -188,10 +188,11 @@ class PackageRulesConfig(BaseModel):
     bookable_cap: int = 65
     category_buffers: Dict[str, int] = Field(
         default_factory=lambda: {
-            "CLASSIC": 1,
-            "DELUXE": 1,
-            "BAYVIEW_SUITE": 1,
-            "PENTHOUSE": 0,
+            # Keyed by live OPERA room type codes (see integrations/opera/room_catalog.py).
+            "SDDB": 1,
+            "DXRM": 1,
+            "BVTW": 1,
+            "PHKN": 0,
         }
     )
     deposit_percent: int = 25

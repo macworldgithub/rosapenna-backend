@@ -230,10 +230,50 @@ class PackagePricingServiceTests(unittest.TestCase):
         self.assertFalse(res.reserves_inventory)
         self.assertEqual(res.freshness_ttl_seconds, 120)
 
+    def _quote_at(self, today: dt.datetime):
+        import types
+        from unittest.mock import patch as _patch
+
+        class _FakeDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return today
+
+        fake_dt = types.SimpleNamespace(
+            datetime=_FakeDateTime, date=dt.date, timedelta=dt.timedelta, timezone=dt.timezone, time=dt.time
+        )
+        req = PackageQuoteRequest(
+            arrival_date=dt.date(2027, 6, 10),
+            departure_date=dt.date(2027, 6, 12),
+            rooms=[RoomSelectionQuoteRequest(room_category="CLASSIC", room_quantity=1)],
+            golf_rounds=[
+                GolfRoundQuoteRequest(course_id=1, date=dt.date(2027, 6, 10), time="09:30", players=2),
+                GolfRoundQuoteRequest(course_id=3, date=dt.date(2027, 6, 11), time="09:30", players=2),
+            ],
+        )
+        with _patch("rosapenna_backend.services.package_pricing.dt", fake_dt):
+            return self.service.calculate_quote(req)
+
+    def test_booking_inside_six_weeks_pays_in_full(self):
+        res = self._quote_at(dt.datetime(2027, 5, 20, 9, tzinfo=dt.timezone.utc))  # 21 days out
+        self.assertEqual(res.status, "available")
+        self.assertEqual(res.deposit_percent, 100)
+        self.assertEqual(res.deposit_amount, "1320.00")
+        self.assertEqual(res.balance_amount, "0.00")
+
+    def test_booking_45_days_out_gets_seven_days_to_pay(self):
+        res = self._quote_at(dt.datetime(2027, 4, 26, 9, tzinfo=dt.timezone.utc))  # 45 days out
+        self.assertEqual(res.deposit_percent, 25)
+        self.assertEqual(res.balance_due_date, dt.date(2027, 5, 3))
+
     def test_category_buffer_enforcement(self):
         """Room requests exceeding available inventory minus category buffer return unavailable."""
         # DELUXE category has 3 available rooms; buffer is 1 -> net available is 2
         # Requesting 3 rooms must be rejected
+        self.service.update_rules(UpdatePackageRulesRequest(
+            actor="test", reason="fixture room codes", effective_date=dt.date(2026, 1, 1),
+            category_buffers={"CLASSIC": 1, "DELUXE": 1},
+        ))
         req = PackageQuoteRequest(
             arrival_date=dt.date(2027, 6, 10),
             departure_date=dt.date(2027, 6, 12),

@@ -35,6 +35,8 @@ class RoomAvailabilityResponse(BaseModel):
     source: str = "opera_cloud"  # "opera_cloud" or "fixture_fallback"
     retrieved_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.timezone.utc))
     categories: List[RoomCategoryAvailability] = Field(default_factory=list)
+    # Room types OPERA returned with only zero-price plans (COMP, HOUSE...): rooms exist, no public rate.
+    unpriced_room_types: int = 0
 
 
 class RoomOccupant(BaseModel):
@@ -155,6 +157,9 @@ class RoomReservationDetail(BaseModel):
     occupants: List[RoomOccupant] = Field(default_factory=list)
     sharing_assignments: List[DateSharingAssignment] = Field(default_factory=list)
     guest_phone: Optional[str] = None
+    rate_plan_code: Optional[str] = None
+    primary_profile_id: Optional[str] = None
+    comment_texts: List[str] = Field(default_factory=list)
     total_amount: float
     currency: str = "EUR"
     source: str = "opera_cloud"

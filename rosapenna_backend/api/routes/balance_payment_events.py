@@ -30,27 +30,50 @@ SIMULATOR_ROLES = require_staff_roles("staff_operator", "developer", "admin", "r
 
 @router.post(
     "/payments/prommt/events",
-    summary="Prommt payment provider webhook ingress (scaffold)",
+    summary="Prommt webhook for live balance payments (signature checked, status re-read from Prommt)",
 )
 async def handle_prommt_provider_event(
     request: Request,
     response: Response,
     settings: Settings = Depends(get_settings),
+    service: BalancePaymentService = Depends(get_balance_payment_service),
 ) -> Dict[str, Any]:
-    """Future provider webhook ingress boundary.
+    """The webhook is only a trigger. Evidence comes from Prommt's API, never from the webhook body."""
+    from starlette.concurrency import run_in_threadpool
+    from rosapenna_backend.integrations.payments.balance_gateway import (
+        BalanceGatewayError,
+        BalanceGatewaySignatureError,
+        PrommtBalanceGateway,
+    )
 
-    Disabled by default until official provider contract and signed payload specification are verified.
-    """
     response.headers["Cache-Control"] = "no-store"
-    if not settings.balance_provider_ingress_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Prommt provider webhook ingress is disabled pending official signed contract verification",
-            headers={"Cache-Control": "no-store"},
-        )
+    if (
+        not settings.balance_provider_ingress_enabled
+        or settings.balance_payment_mode.strip().lower() != "live"
+        or not isinstance(service.gateway, PrommtBalanceGateway)
+    ):
+        raise HTTPException(status_code=503, detail="Prommt balance webhook is disabled", headers={"Cache-Control": "no-store"})
 
-    # When enabled in future: read raw body up to 64 KiB, verify signature in constant time, ingest
-    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Provider contract unverified")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 16384:
+            raise HTTPException(status_code=413, detail="Webhook body is too large")
+        raw.extend(chunk)
+    try:
+        evidence = await run_in_threadpool(service.gateway.verify_event, bytes(raw), request.headers.get("X-Signature", ""))
+    except BalanceGatewaySignatureError:
+        raise HTTPException(status_code=401, detail="Invalid Prommt event") from None
+    except BalanceGatewayError:
+        raise HTTPException(status_code=502, detail="Prommt status could not be re-read; Prommt will retry") from None
+    if evidence.status == "pending":
+        return {"status": "ignored"}
+    try:
+        receipt, booking = await run_in_threadpool(service.ingest_verified_evidence, evidence=evidence, actor="prommt_webhook")
+    except BalanceEvidenceTamperedError:
+        raise HTTPException(status_code=409, detail="Payment evidence does not match the balance request") from None
+    except (BalanceNotFoundError, BalancePaymentError):
+        raise HTTPException(status_code=409, detail="Payment does not match a saved balance request") from None
+    return {"status": "applied", "receipt_id": receipt.receipt_id, "ledger_version": booking.ledger_version}
 
 
 @router.post(

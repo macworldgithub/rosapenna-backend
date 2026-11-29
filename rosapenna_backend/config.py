@@ -169,8 +169,23 @@ def validate_security_settings():
         raise RuntimeError("BOOKING_ENVIRONMENT must be development, test, staging, or production")
 
     payment_mode = settings.payment_mode.strip().lower()
-    if payment_mode not in {"disabled", "simulation", "prommt_test"}:
-        raise RuntimeError("BOOKING_PAYMENT_MODE must be 'disabled', 'simulation', or 'prommt_test'")
+    if payment_mode not in {"disabled", "simulation", "prommt_test", "prommt_live"}:
+        raise RuntimeError("BOOKING_PAYMENT_MODE must be 'disabled', 'simulation', 'prommt_test', or 'prommt_live'")
+    if payment_mode == "prommt_live":
+        # Real guest deposits. Every condition must hold, or the service refuses to start.
+        from rosapenna_backend.integrations.prommt.client import PrommtClient, PrommtSettings
+
+        prommt = PrommtSettings()
+        if environment not in {"staging", "production"}:
+            raise RuntimeError("Live Prommt deposits are allowed only in staging or production")
+        if os.getenv("PROMMT_ALLOW_LIVE_CALLS", "").strip().lower() not in {"true", "1", "yes"} or not prommt.allow_live_calls:
+            raise RuntimeError("Live Prommt deposits require PROMMT_ALLOW_LIVE_CALLS=true in the server environment")
+        if prommt.mode != "LIVE":
+            raise RuntimeError("Live Prommt deposits require PROMMT_MODE=LIVE")
+        if prommt.base_url.rstrip("/") != PrommtClient.ORIGIN:
+            raise RuntimeError("Live Prommt deposits require the official Prommt API address")
+        if not prommt.api_key.get_secret_value().strip() or not prommt.webhook_secret.get_secret_value().strip():
+            raise RuntimeError("Live Prommt deposits require PROMMT_API_KEY and PROMMT_WEBHOOK_SECRET")
     if payment_mode == "prommt_test":
         from rosapenna_backend.database import MongoSettings
 
@@ -241,8 +256,16 @@ def validate_security_settings():
         raise RuntimeError("N08 staff pre-arrival routes are allowed only in test")
 
     balance_payment_mode = settings.balance_payment_mode.strip().lower()
-    if balance_payment_mode not in {"disabled", "simulation"}:
-        raise RuntimeError("BOOKING_BALANCE_PAYMENT_MODE must be 'disabled' or 'simulation'")
+    if balance_payment_mode not in {"disabled", "simulation", "live"}:
+        raise RuntimeError("BOOKING_BALANCE_PAYMENT_MODE must be 'disabled', 'simulation', or 'live'")
+
+    if balance_payment_mode == "live":
+        if environment not in {"staging", "production"}:
+            raise RuntimeError("Live balance payment mode is allowed only in staging or production")
+        if os.getenv("PROMMT_ALLOW_LIVE_CALLS", "").strip().lower() not in {"true", "1", "yes"}:
+            raise RuntimeError("Live balance payment mode requires PROMMT_ALLOW_LIVE_CALLS=true")
+        if not settings.balance_payments_enabled:
+            raise RuntimeError("Live balance mode requires BOOKING_BALANCE_PAYMENTS_ENABLED=true")
 
     if balance_payment_mode == "simulation":
         if environment in {"staging", "production"}:
@@ -253,8 +276,8 @@ def validate_security_settings():
     if settings.balance_staff_api_enabled and environment in {"staging", "production"}:
         raise RuntimeError("N09 staff balance payment routes are forbidden in staging or production")
 
-    if settings.balance_provider_ingress_enabled:
-        raise RuntimeError("BOOKING_BALANCE_PROVIDER_INGRESS_ENABLED must remain false until verified contract is authorized")
+    if settings.balance_provider_ingress_enabled and balance_payment_mode != "live":
+        raise RuntimeError("BOOKING_BALANCE_PROVIDER_INGRESS_ENABLED requires live balance payment mode")
 
     for live_flag in ("PROMMT_ALLOW_LIVE_CALLS", "OPERA_ALLOW_LIVE_WRITES", "BRS_ALLOW_LIVE_WRITES", "EMAIL_ALLOW_LIVE_SEND"):
         if os.getenv(live_flag, "").strip().lower() in {"true", "1", "yes"} and environment in {"development", "test"}:

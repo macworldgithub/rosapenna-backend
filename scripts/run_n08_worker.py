@@ -1,4 +1,4 @@
-"""Standalone bounded worker CLI for Ticket N08 — Pre-arrival scheduling and dispatch.
+﻿"""Standalone bounded worker CLI for Ticket N08 â€” Pre-arrival scheduling and dispatch.
 
 Usage:
   # Dry-run inspection (default):
@@ -24,10 +24,7 @@ if str(backend_root) not in sys.path:
 
 from rosapenna_backend.config import settings, validate_security_settings
 from rosapenna_backend.database import connect_database
-from rosapenna_backend.services.email_delivery import (
-    DisabledConfirmationTransport,
-    RecordingConfirmationTransport,
-)
+from rosapenna_backend.services.email_delivery import build_confirmation_transport
 from rosapenna_backend.services.pre_arrival import PreArrivalService
 
 logging.basicConfig(
@@ -86,21 +83,13 @@ def main() -> int:
             logger.error("BOOKING_PRE_ARRIVAL_MODE is 'disabled'. Execution refused.")
             return 1
 
-        transport = DisabledConfirmationTransport()
-        if mode == "recording":
-            if not settings.pre_arrival_recording_dir:
-                logger.error("BOOKING_PRE_ARRIVAL_RECORDING_DIR is required for recording mode.")
-                return 1
-            transport = RecordingConfirmationTransport(
-                recording_dir=settings.pre_arrival_recording_dir,
-            )
+        if mode == "recording" and not settings.pre_arrival_recording_dir:
+            logger.error("BOOKING_PRE_ARRIVAL_RECORDING_DIR is required for recording mode.")
+            return 1
+        transport = build_confirmation_transport(mode, settings.pre_arrival_recording_dir)
 
-        mmb_enabled = False
-        try:
-            from rosapenna_backend.services.mmb_gate import MmbGateService
-            mmb_enabled = MmbGateService(database=db).is_enabled()
-        except Exception:
-            pass
+        from rosapenna_backend.services.mmb_gate import MmbGateService
+
 
         service = PreArrivalService(
             database=db,
@@ -108,9 +97,14 @@ def main() -> int:
             environment=settings.environment,
             property_id="ROSA",
             test_run_id=settings.pre_arrival_test_run_id,
-            mmb_enabled=mmb_enabled,
+            mmb_gate=MmbGateService(database=db),
             init_indexes=not is_dry_run,
         )
+        if mode == "live" and not is_dry_run:
+            from rosapenna_backend.integrations.opera.client import OperaClient
+            from rosapenna_backend.services.pre_arrival_live import LiveRooming
+
+            service.rooming_service = LiveRooming(db, opera_client=OperaClient())
 
         if is_dry_run:
             from rosapenna_backend.services.pre_arrival import _utc_now

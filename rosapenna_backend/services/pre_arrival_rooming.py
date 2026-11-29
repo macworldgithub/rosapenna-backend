@@ -20,9 +20,17 @@ def digest(token: str) -> str:
 
 
 class SandboxRooming:
-    def __init__(self, database, clock=now):
+    # Live subclasses change these three: record scope, fixture model and invite lifetime.
+    scope = {"synthetic": True}
+    fixture_model = Fixture
+    invite_ttl = dt.timedelta(hours=1)
+
+    def _check_database(self, database):
         if not database.name.startswith("rosapenna_n10_test_"):
             raise ValueError("N10 requires an isolated test database")
+
+    def __init__(self, database, clock=now):
+        self._check_database(database)
         self.bookings = database["rooming_bookings"]
         self.access = database["rooming_access"]
         self.clock = clock
@@ -30,11 +38,11 @@ class SandboxRooming:
         self.access.create_index("session_digest", unique=True, sparse=True)
 
     def _booking(self, reference):
-        row = self.bookings.find_one({"_id": reference, "synthetic": True})
+        row = self.bookings.find_one({"_id": reference, **self.scope})
         if row is None:
             raise HTTPException(404, "Rooming details are unavailable")
         try:
-            fixture = Fixture.model_validate(row.get("fixture"))
+            fixture = self.fixture_model.model_validate(row.get("fixture"))
             if row.get("rooming") is not None:
                 RoomingSnapshot.model_validate(row["rooming"])
         except ValidationError:
@@ -47,7 +55,7 @@ class SandboxRooming:
     def issue_invite(self, reference: str):
         _, fixture = self._booking(reference)
         token = secrets.token_urlsafe(32)
-        expires = self.clock() + dt.timedelta(hours=1)
+        expires = self.clock() + self.invite_ttl
         self.access.insert_one({
             "_id": digest(token), "reference": reference, "lead_version": fixture.lead_version,
             "invite_expires": expires, "cleanup_at": expires,
@@ -163,7 +171,7 @@ class SandboxRooming:
             "submitted_at": recorded_at, "recorded_at": recorded_at, "submitted": snapshot, "recorded": snapshot,
         }
         saved = self.bookings.update_one(
-            {"_id": fixture.reference, "synthetic": True, "version": submission.version, "fixture": row["fixture"]},
+            {"_id": fixture.reference, **self.scope, "version": submission.version, "fixture": row["fixture"]},
             {"$set": {"rooming": snapshot}, "$inc": {"version": 1}, "$push": {"history": operation}},
         )
         fresh, _ = self.session_booking(session)

@@ -36,6 +36,7 @@ from rosapenna_backend.api.schemas.packages import (
 )
 import json
 from rosapenna_backend.api.schemas.booking_linkage import PaymentLedgerEntry
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 from rosapenna_backend.integrations.prommt import (
     PrommtClient,
     PrommtCreatePaymentRequest,
@@ -218,13 +219,17 @@ class PackagePricingService:
         return updated_rules
 
 
+    def _live_deposits(self) -> bool:
+        return getattr(self.settings, "payment_mode", None) == "prommt_live"
+
     def _get_prommt_test_deposit(self, **identifier) -> Optional[dict]:
+        """Find the saved Prommt deposit. TEST and LIVE records never match each other."""
         if self.payments_collection is None:
             return None
         scope = {
             **identifier,
             "evidence_source": "prommt",
-            "is_test": True,
+            "is_test": not self._live_deposits(),
             "purpose": "deposit",
         }
         matches = list(self.payments_collection.find(scope).limit(2))
@@ -265,7 +270,7 @@ class PackagePricingService:
             "quote_id": quote_id,
             "prommt_request_id": resource_id,
             "evidence_source": "prommt",
-            "is_test": True,
+            "is_test": payment.get("is_test") is True,
             "purpose": "deposit",
             "amount": payment["amount"],
             "currency": payment["currency"],
@@ -281,7 +286,12 @@ class PackagePricingService:
             payment.pop("_id", None)
             return payment
 
-        details = self.prommt_client.get_test_payment_details(resource_id)
+        if payment.get("is_test") is True:
+            details = self.prommt_client.get_test_payment_details(resource_id)
+        else:
+            if not self._live_deposits():
+                raise ValueError("A live deposit can be verified only in live deposit mode.")
+            details = self.prommt_client.get_live_payment_details(resource_id)
         # Only PAID_SUCCESS is documented as paid; SETTLED is unconfirmed, so it is not trusted (fail closed).
         if (
             details.status != "PAID_SUCCESS"
@@ -297,7 +307,9 @@ class PackagePricingService:
             "transaction_id": details.transaction_id,
             "provider_reference": resource_id,
             "paid_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            **booking_work_pending_fields(f"prommt_test_{payment['payment_id']}"),
+            **booking_work_pending_fields(
+                f"prommt_{'test' if payment.get('is_test') is True else 'live'}_{payment['payment_id']}"
+            ),
         }
         if event_id:
             fields["prommt_event_id"] = event_id
@@ -398,7 +410,12 @@ class PackagePricingService:
         quote_id = f"QTE-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
         now_str = dt.datetime.now(dt.timezone.utc).isoformat()
         nights = (request.departure_date - request.arrival_date).days
-        balance_due_date = request.arrival_date - dt.timedelta(weeks=rules.balance_due_weeks)
+        today = dt.datetime.now(dt.timezone.utc).date()
+        balance_due_date = schedule_balance_due_date(
+            request.arrival_date, booked_on=today, due_lead_days=rules.balance_due_weeks * 7
+        )
+        # Booked inside the balance due period: the guest pays 100% at booking.
+        pay_in_full = today >= request.arrival_date - dt.timedelta(weeks=rules.balance_due_weeks)
 
         # 1. Eligibility Check: Require accommodation
         if not request.rooms:
@@ -748,7 +765,8 @@ class PackagePricingService:
 
         # 6. Sum Package Totals
         total_package = total_rooms_price + total_golf_price
-        deposit_amount = (total_package * Decimal(rules.deposit_percent) / Decimal(100)).quantize(Decimal("0.01"))
+        deposit_percent = 100 if pay_in_full else rules.deposit_percent
+        deposit_amount = (total_package * Decimal(deposit_percent) / Decimal(100)).quantize(Decimal("0.01"))
         balance_amount = (total_package - deposit_amount).quantize(Decimal("0.01"))
 
         # 7. For Amendments: Compute delta and balance from F05 verified ledger
@@ -835,8 +853,8 @@ class PackagePricingService:
             balance_amount=format(balance_amount, ".2f"),
             balance_due_date=balance_due_date,
             terms_version="terms-v1-20261014",
-            deposit_percent=rules.deposit_percent,
-            balance_percent=rules.balance_percent,
+            deposit_percent=deposit_percent,
+            balance_percent=100 - deposit_percent,
             rate_basis_summary=rate_basis_summary,
             is_golf_ireland_eligible=is_golf_ireland_eligible,
             amendment_summary=amendment_summary,
@@ -1020,18 +1038,22 @@ class PackagePricingService:
         quote_hash = compute_quote_hash(quote)
         is_simulation = False
         is_prommt_test = False
+        is_prommt_live = False
         if self.settings:
             payment_mode = getattr(self.settings, "payment_mode", "disabled").strip().lower()
             simulation_enabled = getattr(self.settings, "simulation_enabled", False) is True
             environment = getattr(self.settings, "environment", "").strip().lower()
-            if payment_mode not in {"disabled", "simulation", "prommt_test"}:
+            if payment_mode not in {"disabled", "simulation", "prommt_test", "prommt_live"}:
                 raise ValueError("Invalid payment mode.")
             if simulation_enabled != (payment_mode == "simulation"):
                 raise ValueError("Payment simulation settings are inconsistent.")
             is_simulation = payment_mode == "simulation" and simulation_enabled
             is_prommt_test = payment_mode == "prommt_test"
+            is_prommt_live = payment_mode == "prommt_live"
             if is_prommt_test and (environment != "test" or self.payments_collection is None):
                 raise ValueError("Prommt test checkout requires a test environment and database.")
+            if is_prommt_live and (environment not in {"staging", "production"} or self.payments_collection is None):
+                raise ValueError("Live deposits require a staging or production environment and database.")
             if is_simulation and (environment not in {"development", "test"} or self.payment_simulator is None):
                 raise ValueError("Payment simulation is unavailable in this environment.")
         elif self.payment_simulator is not None:
@@ -1106,15 +1128,11 @@ class PackagePricingService:
                 "simulation_run_id": sim_run_id,
             }
         else:
-            if self.settings is not None and not is_prommt_test:
-                payment_mode = getattr(self.settings, "payment_mode", "disabled")
-                env_name = getattr(self.settings, "environment", "development")
-                if payment_mode == "disabled":
-                    raise ValueError("Payment processing is currently disabled.")
-                if env_name in {"development", "test"}:
-                    raise ValueError("Live payment processing is strictly prohibited in development and test environments.")
-            elif self.settings is None and self.prommt_client.settings.allow_live_calls:
-                raise ValueError("Live payment processing is strictly prohibited without configured production authorization.")
+            # Only the two verified Prommt profiles may create a real link. The one other path is the
+            # offline sandbox (no settings, live calls off), which never makes a network call.
+            offline_sandbox = self.settings is None and self.prommt_client.settings.allow_live_calls is False
+            if not (is_prommt_test or is_prommt_live or offline_sandbox):
+                raise ValueError("Payment processing is currently disabled.")
 
             payment_id = f"pay_{uuid.uuid4().hex}"
             intent_id = f"bki_{uuid.uuid4().hex}"
@@ -1136,12 +1154,13 @@ class PackagePricingService:
             )
             if is_prommt_test:
                 prommt_resp = self.prommt_client.create_test_checkout_link(prommt_req)
-                payment_url = prommt_resp.payment_url
+            elif is_prommt_live:
+                prommt_resp = self.prommt_client.create_live_checkout_link(prommt_req)
             else:
-                prommt_resp = self.prommt_client.create_payment_request(prommt_req)
-                payment_url = prommt_resp.payment_url or self.prommt_client.get_payment_link(prommt_resp.resource_id)
+                prommt_resp = self.prommt_client.create_payment_request(prommt_req)  # local mock only
+            payment_url = prommt_resp.payment_url
             if not payment_url:
-                payment_url = f"{base_url}/booking/payment?payment_id={payment_id}&intent_id={intent_id}&ref={booking_ref}"
+                raise ValueError("Prommt did not return a payment link.")
 
             payment_doc = {
                 "payment_id": payment_id,
@@ -1170,7 +1189,7 @@ class PackagePricingService:
                 "reserves_inventory": False,
                 "created_at": now_str,
                 "evidence_source": "prommt",
-                "is_test": is_prommt_test,
+                "is_test": not is_prommt_live,
             }
 
         payment_doc["additional_guests"] = [
@@ -1203,7 +1222,7 @@ class PackagePricingService:
         """Read a payment record, automatically transitioning to expired if 7 days passed."""
         doc = self._payments_cache.get(payment_id)
         if self.payments_collection is not None and (
-            not doc or getattr(self.settings, "payment_mode", None) == "prommt_test"
+            not doc or getattr(self.settings, "payment_mode", None) in {"prommt_test", "prommt_live"}
         ):
             doc = self.payments_collection.find_one({"payment_id": payment_id})
             if doc:
@@ -1356,6 +1375,23 @@ class PackagePricingService:
             "reserves_inventory": False,
         }
 
+    def _explain_no_rooms(self, request: PackageSearchRequest) -> str:
+        """Read-only second look at OPERA to tell the guest why no room can be offered."""
+        call = "Please choose other dates or call Reservations on +353 (0)74 91 55301."
+        rates_not_open = False
+        try:
+            every_plan = self.opera_client.get_room_availability(
+                arrival_date=request.arrival_date, departure_date=request.departure_date,
+                adults=request.party_size, children=0, rooms=request.room_count, all_rate_plans=True,
+            )
+            # Rooms exist but only internal zero-price plans (COMP, HOUSE...) are loaded: season not open.
+            rates_not_open = not every_plan.categories and every_plan.unpriced_room_types > 0
+        except Exception:
+            pass  # unknown: never claim the season is closed
+        if rates_not_open:
+            return f"Room availability: online Stay & Play rates are not open for these dates yet. {call}"
+        return f"Room availability: no bed and breakfast rooms are available for these dates. {call}"
+
     def search_stay_and_golf(self, request: PackageSearchRequest) -> PackageSearchResponse:
         """Search live Opera room availability and BRS tee times across all courses.
 
@@ -1481,6 +1517,9 @@ class PackagePricingService:
             logger.warning("Opera availability query failed during package search (%s)", type(exc).__name__)
             room_options = []
             warnings.append("Live room availability could not be read. Please try again or contact Reservations.")
+        else:
+            if not room_options:
+                warnings.append(self._explain_no_rooms(request))
 
         # 4. Live BRS Golf Availability for each preferred course across the stay days
         daily_golf_options: List[DailyCourseTeeTimes] = []
@@ -1653,9 +1692,14 @@ class PackagePricingService:
                 if rounds_picked >= required_rounds:
                     room_subtotal = Decimal(room.subtotal)
                     package_total = room_subtotal + total_golf
-                    dep_amount = (package_total * Decimal(rules.deposit_percent) / Decimal(100)).quantize(Decimal("0.01"))
+                    today = dt.datetime.now(dt.timezone.utc).date()
+                    full = today >= request.arrival_date - dt.timedelta(weeks=rules.balance_due_weeks)
+                    dep_pct = 100 if full else rules.deposit_percent
+                    dep_amount = (package_total * Decimal(dep_pct) / Decimal(100)).quantize(Decimal("0.01"))
                     bal_amount = (package_total - dep_amount).quantize(Decimal("0.01"))
-                    bal_date = request.arrival_date - dt.timedelta(weeks=rules.balance_due_weeks)
+                    bal_date = schedule_balance_due_date(
+                        request.arrival_date, booked_on=today, due_lead_days=rules.balance_due_weeks * 7
+                    )
 
                     pkg_name = f"{room.category_name} & {rounds_picked}-Round Championship"
                     if "St Patrick's Links" not in selected_course_names:

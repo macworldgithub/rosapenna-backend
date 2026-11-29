@@ -7,6 +7,7 @@ monotonic canonical ledger updates, staff controls, and automatic reminder suppr
 from __future__ import annotations
 
 import datetime as dt
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 from decimal import Decimal
 import hashlib
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -238,7 +239,9 @@ class BalancePaymentService:
         ):
             blocked_reason = "UNAPPROVED_OR_EXPIRED_POLICY"
         elif arr_date:
-            balance_due_date = arr_date - dt.timedelta(days=policy.balance_due_lead_days)
+            balance_due_date = schedule_balance_due_date(
+                arr_date, booked_on=linkage_doc.get("created_at"), due_lead_days=policy.balance_due_lead_days
+            )
             if policy.balance_request_lead_days is not None:
                 first_request_date = arr_date - dt.timedelta(days=policy.balance_request_lead_days)
             else:
@@ -602,8 +605,12 @@ class BalancePaymentService:
                 quarantine_reason = "Payment amount does not match the request"
             elif (evidence.environment != self.environment or evidence.property_id != self.property_id
                   or evidence.test_run_id != self.test_run_id or req_doc.get("test_run_id") != self.test_run_id
-                  or evidence.is_test is not True or req_doc.get("is_test") is not True):
-                quarantine_reason = "Payment evidence does not match the active test scope"
+                  or req_doc.get("is_test") is not evidence.is_test
+                  # Live evidence must come from Prommt's API; test evidence only from the simulator.
+                  or (evidence.is_test and evidence.evidence_source != "simulation")
+                  or (not evidence.is_test and (evidence.evidence_source != "prommt_verified"
+                                                or self.environment not in ("staging", "production")))):
+                quarantine_reason = "Payment evidence does not match the active payment scope"
             elif req_doc.get("purpose") != "balance":
                 quarantine_reason = f"Request purpose mismatch: {req_doc.get('purpose')}"
 

@@ -114,105 +114,105 @@ class TestMmbLiveAmendments(unittest.TestCase):
         )
         self.linkage_service.link_booking(req, actor="test_setup")
 
-    def test_search_evaluates_opera_and_all_three_brs_courses(self):
-        """AC 1: Evaluates room availability and all three courses."""
-        req = MmbAmendmentSearchRequest(
-            booking_reference="RSP-20270514-AMEND01",
-            proposed_arrival_date=dt.date(2027, 5, 14),
-            proposed_departure_date=dt.date(2027, 5, 17),
+    def _live(self, *, rooms=None, closed_days=(), fail=False):
+        from rosapenna_backend.api.schemas.packages import (
+            AvailableRoomCategoryOption, AvailableTeeSlotOption, DailyCourseTeeTimes,
+            PackageRulesConfig, PackageSearchResponse,
         )
-        res = self.amendment_service.search_amendment_options(req)
 
-        self.assertEqual(res.booking_reference, "RSP-20270514-AMEND01")
-        self.assertGreaterEqual(len(res.alternatives), 2)
+        rooms = rooms if rooms is not None else [("Classic Room", "Classic Room", 0, "220.00"), ("FAMY", "Family Room", 3, "300.00")]
+        calls = []
 
-        # Verify courses across alternatives
-        courses_found = set()
-        for alt in res.alternatives:
-            for round_opt in alt.golf_options:
-                courses_found.add(round_opt.course_name)
+        class FakePricing:
+            def get_rules(self):
+                return PackageRulesConfig()
 
-        self.assertIn("Old Tom Morris Links", courses_found)
-        self.assertIn("Sandy Hills Links", courses_found)
-        self.assertIn("St Patrick's Links", courses_found)
+            def search_stay_and_golf(self, req):
+                calls.append(req)
+                if fail:
+                    raise RuntimeError("vendor down")
+                days = [req.arrival_date + dt.timedelta(days=i) for i in range((req.departure_date - req.arrival_date).days + 1)]
+                golf = []
+                for day in days:
+                    for cid, name in ((1, "Old Tom Morris Links"), (3, "Sandy Hills Links"), (4, "St Patrick's Links")):
+                        golf.append(DailyCourseTeeTimes(
+                            date=day, course_id=cid, course_name=name, is_closed=day in closed_days,
+                            tee_slots=[] if day in closed_days else [
+                                AvailableTeeSlotOption(time="09:30", available_slots=4, rate_per_player="180.00")],
+                        ))
+                return PackageSearchResponse(
+                    search_id="S1", status="available", arrival_date=req.arrival_date,
+                    departure_date=req.departure_date, nights=(req.departure_date - req.arrival_date).days,
+                    party_size=req.party_size, room_count=req.room_count, is_golf_ireland_eligible=False,
+                    required_minimum_rounds=2,
+                    room_options=[AvailableRoomCategoryOption(
+                        room_category=code, category_name=name, available_rooms=n, rate_per_night=rate,
+                        subtotal="0.00", is_available=n > 0) for code, name, n, rate in rooms],
+                    daily_golf_options=golf, created_at="now",
+                )
+
+        self.amendment_service.pricing_service = FakePricing()
+        return calls
+
+    def _search(self, **kw):
+        return self.amendment_service.search_amendment_options(
+            MmbAmendmentSearchRequest(booking_reference="RSP-20270514-AMEND01", **kw))
+
+    def test_search_uses_live_prices_not_fixed_values(self):
+        calls = self._live()
+        res = self._search(proposed_arrival_date=dt.date(2027, 5, 14), proposed_departure_date=dt.date(2027, 5, 17))
+        self.assertEqual(len(calls), 1)
+        fam = next(a for a in res.alternatives if a.stay_option.room_category == "FAMY")
+        self.assertEqual(fam.stay_option.nightly_rate, "300.00")
+        self.assertEqual(fam.stay_option.stay_total, "900.00")
+        self.assertTrue(all(g.round_price_total == "360.00" for g in fam.golf_options))
 
     def test_search_credits_own_held_stock_without_double_counting(self):
-        """AC 3: Recognizes own held room inventory exactly once."""
-        req = MmbAmendmentSearchRequest(
-            booking_reference="RSP-20270514-AMEND01",
-            proposed_arrival_date=dt.date(2027, 5, 14),
-            proposed_departure_date=dt.date(2027, 5, 17),
-            proposed_room_category="Classic Room",
-        )
-        res = self.amendment_service.search_amendment_options(req)
-
-        # Alt 1 retains the current Classic Room on same dates
+        """AC 3: The booked room on the same dates counts as available even when live shows 0."""
+        self._live()
+        res = self._search(proposed_arrival_date=dt.date(2027, 5, 14), proposed_departure_date=dt.date(2027, 5, 17))
         alt1 = res.alternatives[0]
+        self.assertEqual(alt1.stay_option.room_category, "Classic Room")
         self.assertTrue(alt1.stay_option.own_allocation_retained)
-        self.assertTrue(alt1.stay_option.is_available)
+        self.assertTrue(any(g.own_allocation_retained for g in alt1.golf_options))
+
+    def test_new_dates_do_not_credit_own_room(self):
+        self._live()
+        res = self._search(proposed_arrival_date=dt.date(2027, 6, 14), proposed_departure_date=dt.date(2027, 6, 17))
+        self.assertTrue(all(a.stay_option.room_category != "Classic Room" for a in res.alternatives))
 
     def test_search_complete_package_and_partial_handling(self):
-        """AC 4 & AC 5: Distinguishes complete vs incomplete alternatives."""
-        req = MmbAmendmentSearchRequest(
-            booking_reference="RSP-20270514-AMEND01",
-            proposed_arrival_date=dt.date(2027, 5, 14),
-            proposed_departure_date=dt.date(2027, 5, 17),
-        )
-        res = self.amendment_service.search_amendment_options(req)
-
+        """AC 4 & AC 5: closed tee sheets leave the package incomplete with a reason."""
+        days = [dt.date(2027, 6, 14) + dt.timedelta(days=i) for i in range(4)]
+        self._live(closed_days=days[1:])
+        res = self._search(proposed_arrival_date=days[0], proposed_departure_date=days[3])
+        self.assertTrue(res.alternatives)
         for alt in res.alternatives:
-            if alt.is_complete_package:
-                self.assertTrue(alt.stay_option.is_available)
-                self.assertTrue(all(g.is_available for g in alt.golf_options))
-                self.assertEqual(len(alt.unavailability_reasons), 0)
-            else:
-                # Incomplete alternative must have explicit reasons and cannot be booked
-                self.assertGreater(len(alt.unavailability_reasons), 0)
+            self.assertFalse(alt.is_complete_package)
+            self.assertTrue(alt.unavailability_reasons)
 
     def test_search_strictly_zero_inventory_holds_or_mutations(self):
         """AC 6: Search does not mutate database records or hold inventory."""
+        self._live()
         booking_before = self.linkage_service.get_linkage("RSP-20270514-AMEND01")
-
-        req = MmbAmendmentSearchRequest(
-            booking_reference="RSP-20270514-AMEND01",
-            proposed_arrival_date=dt.date(2027, 5, 14),
-            proposed_departure_date=dt.date(2027, 5, 17),
-            proposed_room_category="Deluxe Room",
-        )
-        res = self.amendment_service.search_amendment_options(req)
-
-        # Assert zero inventory holds
+        res = self._search(proposed_arrival_date=dt.date(2027, 5, 14), proposed_departure_date=dt.date(2027, 5, 17))
         self.assertFalse(res.reserves_inventory)
-
-        # Assert confirmed booking linkage document was not mutated
         booking_after = self.linkage_service.get_linkage("RSP-20270514-AMEND01")
         self.assertEqual(booking_before.opera_stay.room_category, booking_after.opera_stay.room_category)
         self.assertEqual(booking_before.financials, booking_after.financials)
 
-    def test_st_patricks_agronomy_rest_marks_alternative_incomplete(self):
-        """AC 2 & AC 5: St Patrick's rest days mark alternative incomplete with clear reason."""
-        # 2027-05-15 (Saturday) + 2 days = 2027-05-17 (Monday, weekday 0 in [0, 1])
-        req = MmbAmendmentSearchRequest(
-            booking_reference="RSP-20270514-AMEND01",
-            proposed_arrival_date=dt.date(2027, 5, 15),
-            proposed_departure_date=dt.date(2027, 5, 18),
-        )
-        res = self.amendment_service.search_amendment_options(req)
-
-        # Alt 3 includes St Patrick's
-        alt3 = next(a for a in res.alternatives if "St Patrick's" in a.title)
-        self.assertFalse(alt3.is_complete_package)
-        self.assertFalse(alt3.golf_options[1].is_available)
-        self.assertIn("resting for essential agronomy maintenance", alt3.unavailability_reasons[0])
+    def test_vendor_failure_offers_nothing(self):
+        """AC 5/7: a failed live read is never shown as current availability."""
+        self._live(fail=True)
+        res = self._search(proposed_arrival_date=dt.date(2027, 5, 14), proposed_departure_date=dt.date(2027, 5, 17))
+        self.assertEqual(res.alternatives, [])
+        self.assertEqual(res.sources_freshness["hotel_pms"].status, "unavailable")
+        self.assertFalse(res.is_complete_itinerary_available)
 
     def test_search_source_freshness_metadata(self):
         """AC 2 & AC 7: Truthful source freshness metadata attached."""
-        req = MmbAmendmentSearchRequest(booking_reference="RSP-20270514-AMEND01")
-        res = self.amendment_service.search_amendment_options(req)
-
-        self.assertIn("hotel_pms", res.sources_freshness)
-        self.assertIn("golf_brs", res.sources_freshness)
-        self.assertIn("pricing_engine", res.sources_freshness)
+        self._live()
+        res = self._search()
         self.assertEqual(res.sources_freshness["hotel_pms"].status, "confirmed")
         self.assertEqual(res.sources_freshness["golf_brs"].status, "confirmed")
 

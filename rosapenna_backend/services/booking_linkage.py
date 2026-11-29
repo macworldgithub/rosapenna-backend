@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
@@ -518,7 +519,7 @@ class BookingLinkageService:
             dep = dt.date.fromisoformat(opera_stay["departure_date"]) if isinstance(opera_stay["departure_date"], str) else opera_stay["departure_date"]
             nights = max(1, (dep - arr).days)
             # Contractual policy: balance 75% is strictly due 6 weeks (42 days) prior to arrival
-            balance_due_date = arr - dt.timedelta(days=42)
+            balance_due_date = schedule_balance_due_date(arr, booked_on=doc.get("created_at"))
             stay_summary = GuestStaySummary(
                 arrival_date=arr,
                 departure_date=dep,

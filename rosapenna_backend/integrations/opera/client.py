@@ -202,8 +202,11 @@ class OperaClient:
         children: int = 0,
         rooms: int = 1,
         rate_plan_code: Optional[str] = None,
+        all_rate_plans: bool = False,
     ) -> RoomAvailabilityResponse:
         """Search available room categories and rates for the requested dates.
+
+        all_rate_plans=True leaves out ratePlanCode (diagnosis only: tells "rates not open" from "sold out").
 
         OPERA returns no rates unless roomStayQuantity is sent, and returns a paged answer
         unless a rate plan and limit are sent, so both are always set here.
@@ -221,7 +224,7 @@ class OperaClient:
         hotel_id = self.settings.hotel_id.strip()
         app_key = self.settings.app_key.get_secret_value().strip()
 
-        params = urllib.parse.urlencode({
+        query = {
             "roomStayStartDate": arrival_date.isoformat(),
             "roomStayEndDate": departure_date.isoformat(),
             "adults": adults,
@@ -229,7 +232,10 @@ class OperaClient:
             "roomStayQuantity": rooms,
             "ratePlanCode": rate_plan_code or self.settings.stay_play_rate_plan,
             "limit": 100,
-        })
+        }
+        if all_rate_plans:
+            query.pop("ratePlanCode")
+        params = urllib.parse.urlencode(query)
         url = f"{gateway}/par/v1/hotels/{hotel_id}/availability?{params}"
 
         headers = {
@@ -394,6 +400,13 @@ class OperaClient:
         """Map OHIP raw availability response into our internal domain model."""
         categories: List[RoomCategoryAvailability] = []
         hotel_avail = payload.get("hotelAvailability", [])
+        unpriced = {
+            str(rate.get("roomType") or "").upper()
+            for item in hotel_avail if isinstance(item, dict)
+            for stay in item.get("roomStays") or []
+            for rate in stay.get("roomRates") or []
+            if rate.get("roomType")
+        }
 
         for item in hotel_avail:
             if "roomStays" in item:
@@ -442,6 +455,7 @@ class OperaClient:
             children=children,
             source="opera_cloud",
             categories=categories,
+            unpriced_room_types=len(unpriced - {c.room_category.upper() for c in categories}),
         )
 
     def _parse_room_stays(self, item: Dict[str, Any], rooms: int) -> List[RoomCategoryAvailability]:
@@ -508,7 +522,17 @@ class OperaClient:
         stay_info = res_data.get("roomStay", {})
         arrival = dt.date.fromisoformat(stay_info.get("arrivalDate", dt.date.today().isoformat()))
         departure = dt.date.fromisoformat(stay_info.get("departureDate", (dt.date.today() + dt.timedelta(days=2)).isoformat()))
-        room_category = stay_info.get("roomType", "CLASSIC")
+        # OHIP GET returns roomType and ratePlanCode inside roomStay.roomRates[]; older shapes put them on roomStay.
+        first_rate = next((r for r in (stay_info.get("roomRates") or []) if isinstance(r, dict)), {})
+        room_category = stay_info.get("roomType") or first_rate.get("roomType") or "UNKNOWN"
+        rate_plan_code = stay_info.get("ratePlanCode") or first_rate.get("ratePlanCode")
+        raw_comments = res_data.get("comments") or []
+        if isinstance(raw_comments, dict):
+            raw_comments = raw_comments.get("commentInfo") or []
+        comment_texts = [
+            str(((item.get("comment") or {}).get("text") or {}).get("value") or "")
+            for item in raw_comments if isinstance(item, dict)
+        ]
         room_num = stay_info.get("assignedRoomNumber")  # Hotel physical room allocation
 
         occupants: List[RoomOccupant] = []
@@ -518,8 +542,19 @@ class OperaClient:
                 last_name=guest.get("lastName", "Guest"),
                 is_primary=bool(guest.get("isPrimary", False)),
             ))
-        if not occupants and res_data.get("reservationGuests"):
-            for rg in res_data.get("reservationGuests", []):
+        raw_guests = res_data.get("reservationGuests") or []
+        if isinstance(raw_guests, dict):
+            raw_guests = raw_guests.get("reservationGuest") or []
+        primary_profile_id = None
+        for rg in raw_guests:
+            if not isinstance(rg, dict):
+                continue
+            ids = (rg.get("profileInfo") or {}).get("profileIdList") or []
+            pid = next((i.get("id") for i in ids if isinstance(i, dict) and i.get("type") == "Profile"), None)
+            if pid and (rg.get("primary") or primary_profile_id is None):
+                primary_profile_id = str(pid)
+        if not occupants and raw_guests:
+            for rg in raw_guests:
                 profile = rg.get("profileInfo", {}).get("profile", {}).get("customer", {})
                 names = profile.get("personName", [])
                 if names:
@@ -530,10 +565,11 @@ class OperaClient:
                     ))
 
         guest_phone = None
-        if res_data.get("reservationGuests"):
-            for rg in res_data.get("reservationGuests", []):
-                profile = rg.get("profileInfo", {}).get("profile", {}).get("customer", {})
-                telephones = profile.get("telephones", {}).get("telephoneInfo", [])
+        if raw_guests:
+            for rg in raw_guests:
+                full_profile = rg.get("profileInfo", {}).get("profile", {})
+                profile = full_profile.get("customer", {})
+                telephones = (full_profile.get("telephones") or profile.get("telephones") or {}).get("telephoneInfo", [])
                 if telephones and isinstance(telephones, list):
                     phone_entry = telephones[0].get("telephone", {})
                     phone_val = phone_entry.get("phoneNumber")
@@ -557,6 +593,9 @@ class OperaClient:
             room_number=room_num,
             occupants=occupants,
             guest_phone=guest_phone,
+            rate_plan_code=rate_plan_code,
+            primary_profile_id=primary_profile_id,
+            comment_texts=[t for t in comment_texts if t],
             total_amount=total_amount,
             currency=currency,
             source="opera_cloud",
@@ -856,6 +895,9 @@ class OperaClient:
         readback = self.get_reservation(clean_id)
         if readback.arrival_date != arrival or readback.departure_date != departure or readback.room_category.upper() != category:
             raise OperaReadbackMismatchError("Readback verification failed: amended fields do not match Opera values.")
+        rooming_text = self.rooming_comment_text(request)
+        if rooming_text and rooming_text not in readback.comment_texts:
+            raise OperaReadbackMismatchError("Readback verification failed: the rooming list comment is not on the reservation.")
 
         return ReservationWriteResult(
             reservation_id=clean_id,
@@ -894,11 +936,61 @@ class OperaClient:
             )
 
         detail = self.get_reservation(clean_id)
+        phone = detail.guest_phone
+        if self.is_configured and detail.primary_profile_id and detail.source == "opera_cloud":
+            profile = self._crm_profile_request("GET", detail.primary_profile_id)
+            phones = ((profile.get("profileDetails") or {}).get("telephones") or {}).get("telephoneInfo") or []
+            entries = [(p.get("telephone") or {}) for p in phones if isinstance(p, dict)]
+            chosen = next((e for e in entries if e.get("primaryInd")), entries[0] if entries else {})
+            phone = str(chosen.get("phoneNumber")).strip() if chosen.get("phoneNumber") else None
         return ReservationPhoneSnapshot(
             reservation_id=clean_id,
-            phone_number=detail.guest_phone,
+            phone_number=phone,
             source=detail.source,
         )
+
+    def _crm_profile_request(self, method: str, profile_id: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """GET or PUT /crm/v1/profiles/{profileId} (OHIP crm.json getProfile / putProfile)."""
+        if method not in {"GET", "PUT"}:
+            raise ValueError("Unsupported CRM method")
+        if method == "PUT" and not self.settings.allow_live_writes:
+            raise OperaPermissionError("Opera live writes are disabled.")
+        token = self._get_oauth_token()
+        hotel_id = self.settings.hotel_id.strip()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "x-app-key": self.settings.app_key.get_secret_value().strip(),
+            "x-hotelid": hotel_id,
+            "Accept": "application/json",
+        }
+        if self.settings.enterprise_id:
+            headers["enterpriseId"] = self.settings.enterprise_id
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        url = f"{self.settings.effective_gateway}/crm/v1/profiles/{urllib.parse.quote(profile_id, safe='')}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.settings.timeout_seconds) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            logger.error("Opera profile %s failed with HTTP %d", method, exc.code)
+            if exc.code == 401:
+                self._cached_token = None
+                raise OperaAuthError() from exc
+            if exc.code == 403:
+                raise OperaPermissionError() from exc
+            if exc.code == 404:
+                raise OperaNotFoundError("Guest profile was not found.") from exc
+            if exc.code == 409:
+                raise OperaConflictError() from exc
+            if exc.code == 429:
+                raise OperaRateLimitError() from exc
+            raise OperaUnavailableError(f"Opera Cloud profile returned HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise OperaUnavailableError("Could not connect to Opera Cloud profile endpoint.") from exc
 
     def update_reservation_phone(
         self,
@@ -950,71 +1042,28 @@ class OperaClient:
                     f"Opera live write blocked: gateway host '{parsed_host}' does not match production domain '{self.settings.production_domain}'."
                 )
 
-        token = self._get_oauth_token()
-        gateway = self.settings.effective_gateway
-        hotel_id = self.settings.hotel_id.strip()
-        app_key = self.settings.app_key.get_secret_value().strip()
+        # OHIP keeps phone numbers on the guest profile (crm.json putProfile:
+        # profileDetails.telephones.telephoneInfo[].telephone). Read the whole profile, change only
+        # the primary phone, and send the whole profile back, so no other profile data is lost.
+        if not current.primary_profile_id:
+            raise OperaIntegrationError(
+                "The lead guest profile ID was not found on the reservation.", status_code=409, detail_code="no_profile_id"
+            )
+        profile = self._crm_profile_request("GET", current.primary_profile_id)
+        details = profile.setdefault("profileDetails", {})
+        phones = details.setdefault("telephones", {}).setdefault("telephoneInfo", [])
+        target = next((p for p in phones if isinstance(p, dict) and (p.get("telephone") or {}).get("primaryInd")), None)
+        if target is None:
+            target = {"telephone": {"phoneTechType": "PHONE", "primaryInd": True}}
+            phones.insert(0, target)
+        target.setdefault("telephone", {})["phoneNumber"] = clean_phone
+        profile["profileIdList"] = profile.get("profileIdList") or [
+            {"type": "Profile", "idContext": "OPERA", "id": current.primary_profile_id}
+        ]
+        profile.pop("links", None)
+        self._crm_profile_request("PUT", current.primary_profile_id, profile)
 
-        # Narrow OHIP reservation telephone update
-        url = f"{gateway}/rsv/v1/hotels/{hotel_id}/reservations/{urllib.parse.quote(clean_id)}"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "x-app-key": app_key,
-            "x-hotelid": hotel_id,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-        if self.settings.enterprise_id:
-            headers["enterpriseId"] = self.settings.enterprise_id
-
-        # Narrow payload targeting only reservation lead guest telephone
-        primary_guest = next((occ for occ in current.occupants if occ.is_primary), current.occupants[0] if current.occupants else None)
-        given_name = primary_guest.first_name if primary_guest else "Guest"
-        surname = primary_guest.last_name if primary_guest else "Guest"
-
-        payload = {
-            "reservation": {
-                "reservationGuests": [
-                    {
-                        "profileInfo": {
-                            "profile": {
-                                "customer": {
-                                    "personName": [{"givenName": given_name, "surname": surname}],
-                                    "telephones": {
-                                        "telephoneInfo": [{"telephone": {"phoneNumber": clean_phone}}]
-                                    },
-                                }
-                            }
-                        }
-                    }
-                ]
-            }
-        }
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
-
-        try:
-            with urllib.request.urlopen(req, timeout=self.settings.timeout_seconds) as resp:
-                pass
-        except urllib.error.HTTPError as exc:
-            logger.error("Opera reservation telephone update failed with HTTP %d", exc.code)
-            if exc.code == 401:
-                self._cached_token = None
-                raise OperaAuthError() from exc
-            if exc.code == 403:
-                raise OperaPermissionError() from exc
-            if exc.code == 404:
-                raise OperaNotFoundError(f"Reservation '{clean_id}' was not found.") from exc
-            if exc.code == 409:
-                raise OperaConflictError() from exc
-            if exc.code == 429:
-                raise OperaRateLimitError() from exc
-            raise OperaUnavailableError(f"Opera Cloud reservation returned HTTP {exc.code}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            logger.error("Opera reservation telephone update connection failed (%s)", type(exc).__name__)
-            raise OperaUnavailableError("Could not connect to Opera Cloud reservation endpoint.") from exc
-
-        # Authoritative independent readback
+        # Authoritative independent readback from the profile
         readback = self.get_reservation_phone(clean_id)
         if readback.phone_number != clean_phone:
             raise OperaReadbackMismatchError(
@@ -1122,13 +1171,17 @@ class OperaClient:
                 for sa in req.sharing_assignments
             )
             comments.append({"comment": {"text": {"value": f"Room Sharing: {sharing_text}"}}})
-        if comments:
-            room_stay["comments"] = comments
+        reservation_comments = [
+            {"comment": {**c["comment"], "commentTitle": "Guest request", "notificationLocation": "RESERVATION",
+                         "type": "GEN", "internal": False}}
+            for c in comments
+        ]
 
         return {
             "reservations": {
                 "reservation": [
                     {
+                        **({"comments": reservation_comments} if reservation_comments else {}),
                         "hotelId": self.settings.hotel_id.strip(),
                         "reservationStatus": "Reserved",
                         "roomStay": room_stay,
@@ -1141,6 +1194,26 @@ class OperaClient:
             }
         }
 
+    @staticmethod
+    def rooming_comment_text(request: UpdateReservationRequest) -> Optional[str]:
+        """Rooming list (occupant names and sharing) as one reservation comment for the front desk."""
+        if request.occupants is None and not request.sharing_assignments:
+            return None
+        parts = []
+        if request.occupants:
+            names = ", ".join(
+                f"{o.first_name} {o.last_name}{' (lead)' if o.is_primary else ''}" for o in request.occupants
+            )
+            parts.append(f"Guests: {names}")
+        for sa in request.sharing_assignments or []:
+            line = f"{sa.date.isoformat()}: {', '.join(sa.occupant_names)}"
+            if sa.bed_type_preference:
+                line += f" ({sa.bed_type_preference})"
+            if sa.notes:
+                line += f" - {sa.notes}"
+            parts.append(line)
+        return ("Rooming list: " + "; ".join(parts))[:2000]
+
     def _build_ohip_amend_payload(
         self,
         request: UpdateReservationRequest,
@@ -1150,72 +1223,59 @@ class OperaClient:
         category: str,
         occupants: List[RoomOccupant],
     ) -> Dict[str, Any]:
-        """Format OHIP Update Reservation payload preserving unmodified fields."""
-        guest_profiles = []
-        for occ in occupants:
-            profile_data: Dict[str, Any] = {
-                "customer": {
-                    "personName": [
-                        {
-                            "givenName": occ.first_name,
-                            "surname": occ.last_name,
-                        }
-                    ]
-                }
-            }
-            if request.guest_phone:
-                profile_data["customer"]["telephones"] = {
-                    "telephoneInfo": [{"telephone": {"phoneNumber": request.guest_phone}}]
-                }
-            if request.guest_email:
-                profile_data["customer"]["emails"] = {
-                    "emailInfo": [{"email": {"emailAddress": request.guest_email}}]
-                }
-            guest_profiles.append({
-                "profileInfo": {
-                    "profile": profile_data
-                }
-            })
+        """OHIP putReservation body (rsv.json v26.3, definition changeReservation).
+
+        Shape: {"reservations": [ {hotelId, reservationIdList, roomStay?, comments?} ]}.
+        - roomStay is sent only when dates, room type or quantity change, so an occupant-only
+          update can never reprice the stay. The current rate plan is kept (never invented).
+        - Occupant names and sharing go into one reservation comment ("comments.commentInfo").
+          The lead guest profile is not replaced, so no duplicate guest profiles are created.
+        """
+        reservation: Dict[str, Any] = {
+            "hotelId": self.settings.hotel_id.strip(),
+            "reservationIdList": [{"id": request.reservation_id.strip(), "type": "Reservation"}],
+        }
 
         quantity = request.room_quantity or current.room_quantity
-        room_stay: Dict[str, Any] = {
-            "roomRates": [
-                {
-                    "rates": {
-                        "rate": [
-                            {
-                                "startDate": arrival.isoformat(),
-                                "endDate": departure.isoformat(),
-                            }
-                        ]
-                    },
-                    "ratePlanCode": "BB_STANDARD",
-                    "roomType": category,
-                    "numberOfUnits": quantity,
-                }
-            ],
-            "arrivalDate": arrival.isoformat(),
-            "departureDate": departure.isoformat(),
-        }
-        comments = []
-        if request.special_requests:
-            comments.append({"comment": {"text": {"value": request.special_requests}}})
-        sharing = request.sharing_assignments if request.sharing_assignments is not None else current.sharing_assignments
-        if sharing:
-            sharing_text = "; ".join(
-                f"{sa.date}: {', '.join(sa.occupant_names)} ({sa.bed_type_preference})"
-                for sa in sharing
-            )
-            comments.append({"comment": {"text": {"value": f"Room Sharing: {sharing_text}"}}})
-        if comments:
-            room_stay["comments"] = comments
-
-        return {
-            "reservation": {
-                "roomStay": room_stay,
-                "reservationGuests": guest_profiles,
+        stay_changed = (
+            arrival != current.arrival_date
+            or departure != current.departure_date
+            or category != current.room_category.upper()
+            or quantity != current.room_quantity
+        )
+        if stay_changed:
+            rate_plan = current.rate_plan_code or self.settings.stay_play_rate_plan
+            reservation["roomStay"] = {
+                "arrivalDate": arrival.isoformat(),
+                "departureDate": departure.isoformat(),
+                "roomRates": [
+                    {
+                        "roomType": category,
+                        "ratePlanCode": rate_plan,
+                        "numberOfUnits": quantity,
+                        "start": arrival.isoformat(),
+                        "end": departure.isoformat(),
+                        "rates": {"rate": [{"start": arrival.isoformat(), "end": departure.isoformat()}]},
+                    }
+                ],
             }
-        }
+
+        comment_info = []
+        rooming = self.rooming_comment_text(request)
+        if rooming:
+            comment_info.append({"comment": {
+                "text": {"value": rooming}, "commentTitle": "Rooming list",
+                "notificationLocation": "PROPDFLT", "type": "RESERVATION", "internal": False,
+            }})
+        if request.special_requests:
+            comment_info.append({"comment": {
+                "text": {"value": request.special_requests[:2000]}, "commentTitle": "Guest request",
+                "notificationLocation": "PROPDFLT", "type": "RESERVATION", "internal": False,
+            }})
+        if comment_info:
+            reservation["comments"] = {"commentInfo": comment_info}
+
+        return {"reservations": [reservation]}
 
     def _extract_reservation_id(self, location_header: str, resp_body: Dict[str, Any]) -> Optional[str]:
         """Extract reservation ID from HTTP Location header or OHIP response body."""

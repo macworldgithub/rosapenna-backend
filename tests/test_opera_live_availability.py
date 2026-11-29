@@ -1,4 +1,4 @@
-"""Offline tests for live OPERA room availability (current response shape, RBBR rate plan).
+﻿"""Offline tests for live OPERA room availability (current response shape, RBBR rate plan).
 
 No test calls the real OPERA, BRS, Prommt or email services. urlopen and the token call are mocked.
 """
@@ -174,7 +174,7 @@ class LiveAvailabilityParseTests(unittest.TestCase):
 
 class RoomCatalogTests(unittest.TestCase):
     def test_known_and_unknown_room_labels(self):
-        self.assertEqual(room_label("PHKN"), "Penthouse Suite (King)")
+        self.assertEqual(room_label("PHKN"), "Penthouse Suite King")
         self.assertEqual(room_label("famy"), "Family Room")
         self.assertEqual(room_label("ZZZZ"), "Room type ZZZZ")
         self.assertEqual(room_label(""), "Room type ")
@@ -196,7 +196,7 @@ def live_avail_for_search() -> RoomAvailabilityResponse:
         categories=[
             RoomCategoryAvailability(
                 room_category="PHKN",
-                category_name="Penthouse Suite (King)",
+                category_name="Penthouse Suite King",
                 available_rooms=3,
                 rates=[
                     RoomRatePlan(rate_plan_code="BGO", rate_plan_name="BGO", total_amount=1500.0, breakfast_included=False),
@@ -205,7 +205,7 @@ def live_avail_for_search() -> RoomAvailabilityResponse:
             ),
             RoomCategoryAvailability(
                 room_category="SSKN",
-                category_name="Superior Suite (King)",
+                category_name="Senior Suite King",
                 available_rooms=4,
                 rates=[
                     RoomRatePlan(rate_plan_code="BGO", rate_plan_name="BGO", total_amount=800.0, breakfast_included=False),
@@ -248,7 +248,7 @@ class LiveSearchTests(unittest.TestCase):
         res = self.search()
         self.assertEqual([r.room_category for r in res.room_options], ["PHKN"])
         option = res.room_options[0]
-        self.assertEqual(option.category_name, "Penthouse Suite (King)")
+        self.assertEqual(option.category_name, "Penthouse Suite King")
         self.assertEqual(option.rate_per_night, "500.00")  # 1000 total / 2 nights
         self.assertEqual(option.subtotal, "1000.00")
         self.assertEqual(option.rate_plan_code, "RBBR")
@@ -336,7 +336,7 @@ class LiveQuoteTests(unittest.TestCase):
         quote = self.quote("SSKN")
         self.assertEqual(quote.status, "unavailable")
         self.assertIn(
-            "No bed and breakfast rate is available for Superior Suite (King) on these dates.",
+            "No bed and breakfast rate is available for Senior Suite King on these dates.",
             quote.errors,
         )
 

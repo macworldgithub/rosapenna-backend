@@ -952,11 +952,12 @@ class TestGuestConfirmationPdf(unittest.TestCase):
         self.assertNotIn("TEST BOOKING", real_text)
         self.assertNotIn("NOT A REAL", real_text)
 
-    def test_real_booking_without_policy_text_shows_marked_placeholder(self):
+    def test_real_booking_without_policy_text_shows_standard_scope_terms(self):
         text = pdf_text(build_n07_confirmation_pdf(make_real_snapshot(terms_version="v2.3-approved")))
-        self.assertIn("Booking terms: see your reservation terms (version v2.3-approved).", text)
-        self.assertNotIn("%", text)  # no invented cancellation percentages
-        self.assertNotRegex(text, r"(?i)refund|cancellation fee")
+        self.assertIn("Terms version: v2.3-approved", text)
+        self.assertIn("25% deposit", text)  # scope baseline
+        self.assertIn("6 weeks (42 days)", text)
+        self.assertNotRegex(text, r"(?i)cancellation fee|\d+% refund")  # no invented refund amounts
 
     def test_real_booking_with_policy_text_shows_it(self):
         snapshot = make_real_snapshot(content={"policy_text": "Line one.\nLine two."})

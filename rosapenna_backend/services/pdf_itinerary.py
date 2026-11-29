@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 import html
 import io
 import re
@@ -344,7 +345,7 @@ def build_itinerary_pdf(booking: Dict[str, Any]) -> bytes:
     if not balance_due_date_str and arr_date_val:
         try:
             arr_dt = dt.date.fromisoformat(str(arr_date_val).split("T")[0])
-            bal_dt = arr_dt - dt.timedelta(days=42)
+            bal_dt = schedule_balance_due_date(arr_dt)
             balance_due_date_str = bal_dt.strftime("%d %B %Y")
         except Exception:
             pass
@@ -819,6 +820,22 @@ def _next_steps_block(snapshot: "BookingConfirmationSnapshot", s: dict[str, Para
     return [KeepTogether([*_section("What Happens Next", s), table]), Spacer(1, 16)]
 
 
+# Standard Stay & Play terms, built only from the approved scope baseline (Scope v1.1,
+# "Booking rules and decisions"). Used when a booking has no saved policy text.
+# Owner decision 2026-11-29 (client question on terms unanswered). No refund percentages are invented.
+STANDARD_TERMS_TEXT = (
+    "1. A 25% deposit secures the booking. The deposit is non-refundable.\n"
+    "2. The 75% balance is due 6 weeks (42 days) before arrival. We send the first balance request "
+    "8 weeks before arrival. Bookings made within 6 weeks of arrival are paid in full at booking.\n"
+    "3. Payment links expire after 7 days. We send a reminder on day 5. No room or tee time is held "
+    "until payment is verified.\n"
+    "4. We never cancel a confirmed booking automatically. To change or cancel, contact Reservations; "
+    "credits and refunds follow the resort's policy and are confirmed in writing.\n"
+    "5. Caddies are requests only, subject to availability and payable on the day.\n"
+    "6. The hotel assigns room numbers before arrival. Rates include bed and breakfast; golf is charged separately."
+)
+
+
 def _terms_block(snapshot: "BookingConfirmationSnapshot", s: dict[str, ParagraphStyle]) -> list[Any]:
     version = _esc(snapshot.terms_version)
     policy = (snapshot.content.policy_text or "").strip()
@@ -827,12 +844,7 @@ def _terms_block(snapshot: "BookingConfirmationSnapshot", s: dict[str, Paragraph
     if policy:
         body = Paragraph(_esc_lines(policy), s["terms"])
     else:
-        # Placeholder only: the approved terms wording is not in the snapshot, so none is invented here.
-        body = Paragraph(
-            f"<b>Booking terms: see your reservation terms (version {version}).</b><br/>"
-            "This document does not reproduce the full terms. Please contact our Reservations team if you would like a copy.",
-            s["terms"],
-        )
+        body = Paragraph(_esc_lines(STANDARD_TERMS_TEXT), s["terms"])
     return [
         CondPageBreak(_MIN_SECTION_SPACE),
         *heading,

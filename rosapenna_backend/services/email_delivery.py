@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 from dataclasses import dataclass
 import email.utils
 import hashlib
+import os
 from pathlib import Path
 import re
 import smtplib
@@ -797,7 +799,7 @@ Rosapenna Reservations Team · reservations@rosapenna.ie
         if date_str:
             try:
                 arrival_date = dt.date.fromisoformat(str(date_str).split("T")[0])
-                due_date = arrival_date - dt.timedelta(weeks=6)
+                due_date = schedule_balance_due_date(arrival_date)
                 balance_due_date_str = due_date.strftime("%d %B %Y")
             except Exception:
                 pass
@@ -1319,6 +1321,99 @@ class RecordingConfirmationTransport(ConfirmationTransportProtocol):
         )
 
 
+class SmtpConfirmationTransport(ConfirmationTransportProtocol):
+    """Live transport: submits the frozen MIME bytes through the configured SMTP account.
+
+    Fails closed unless EMAIL_ALLOW_LIVE_SEND=true and SMTP host, sender, user and password are set.
+    A network error after the DATA command may mean the server accepted the message, so it is
+    reported as "unknown" (staff reconcile) instead of being retried blindly.
+    """
+
+    def __init__(self, settings: Optional[SmtpSettings] = None):
+        self.settings = settings or SmtpSettings()
+
+    def _blocked(self, code: str) -> TransportSubmitOutcome:
+        return TransportSubmitOutcome(state="blocked_dependency", evidence_source="smtp_transport", error_code=code)
+
+    def submit(
+        self,
+        message_bytes: bytes,
+        envelope_recipient: str,
+        message_id: str,
+        attempt_id: str,
+    ) -> TransportSubmitOutcome:
+        s = self.settings
+        if not s.allow_live_send:
+            return self._blocked("LIVE_SEND_DISABLED")
+        password = s.smtp_pass.get_secret_value()
+        if not (s.smtp_host and s.from_email and s.smtp_user and password):
+            return self._blocked("SMTP_NOT_CONFIGURED")
+        recipient = envelope_recipient.strip() if isinstance(envelope_recipient, str) else ""
+        if not re.fullmatch(r"[^@\s<>]{1,64}@[^@\s<>]{1,253}\.[A-Za-z]{2,}", recipient):
+            return TransportSubmitOutcome(
+                state="permanent_failure", evidence_source="smtp_transport", error_code="INVALID_RECIPIENT"
+            )
+        if len(message_bytes) > 10 * 1024 * 1024:
+            return TransportSubmitOutcome(
+                state="permanent_failure", evidence_source="smtp_transport", error_code="MESSAGE_TOO_LARGE"
+            )
+
+        context = ssl.create_default_context()
+        implicit_tls = s.smtp_port == 465 or s.smtp_secure
+        data_sent = False
+        try:
+            if implicit_tls:
+                connection = smtplib.SMTP_SSL(s.smtp_host, s.smtp_port, timeout=30, context=context)
+            else:
+                connection = smtplib.SMTP(s.smtp_host, s.smtp_port, timeout=30)
+            with connection as server:
+                if not implicit_tls:
+                    server.ehlo()
+                    server.starttls(context=context)
+                    server.ehlo()
+                server.login(s.smtp_user, password)
+                data_sent = True
+                refused = server.sendmail(s.from_email, [recipient], message_bytes)
+            if refused:
+                return TransportSubmitOutcome(
+                    state="permanent_failure", evidence_source="smtp_transport", error_code="RECIPIENT_REFUSED"
+                )
+            return TransportSubmitOutcome(
+                state="accepted_by_transport",
+                evidence_source="smtp_transport",
+                accepted_recipient=recipient,
+                provider_reference=message_id,
+            )
+        except smtplib.SMTPRecipientsRefused:
+            return TransportSubmitOutcome(
+                state="permanent_failure", evidence_source="smtp_transport", error_code="RECIPIENT_REFUSED"
+            )
+        except smtplib.SMTPAuthenticationError:
+            return self._blocked("SMTP_AUTH_FAILED")
+        except smtplib.SMTPResponseException as exc:
+            state = "retryable_failure" if 400 <= exc.smtp_code < 500 else "permanent_failure"
+            return TransportSubmitOutcome(state=state, evidence_source="smtp_transport", error_code=f"SMTP_{exc.smtp_code}")
+        except (smtplib.SMTPException, OSError):
+            # Before DATA nothing was sent, so a retry is safe. After DATA the result is unknown.
+            return TransportSubmitOutcome(
+                state="unknown" if data_sent else "retryable_failure",
+                evidence_source="smtp_transport",
+                error_code="SMTP_CONNECTION_ERROR",
+            )
+
+
+def build_confirmation_transport(mode: str, recording_dir: Optional[str] = None) -> ConfirmationTransportProtocol:
+    """Pick the transport for a confirmations/pre-arrival mode: recording, live, or disabled."""
+    clean = (mode or "disabled").strip().lower()
+    if clean == "recording":
+        if not recording_dir:
+            raise RuntimeError("Recording mode needs an explicit recording directory")
+        return RecordingConfirmationTransport(recording_dir=recording_dir)
+    if clean == "live":
+        return SmtpConfirmationTransport()
+    return DisabledConfirmationTransport()
+
+
 def render_n07_email_message(
     snapshot: BookingConfirmationSnapshot,
     recipient_role: Literal["guest", "hotel"],
@@ -1552,7 +1647,10 @@ def render_n08_pre_arrival_message(
             raise ValueError("Action URL must not contain user credentials")
         if parsed.port and parsed.port not in (443, 8443):
             raise ValueError("Action URL uses unexpected port")
-        allowed_hosts = {"rosapenna.ie", "www.rosapenna.ie", "localhost", "127.0.0.1"}
+        allowed_hosts = {"rosapenna.ie", "www.rosapenna.ie", "localhost", "127.0.0.1", "pay.prommt.com", "prommt.com"}
+        site_host = (urlsplit(os.getenv("FRONTEND_BASE_URL", "")).hostname or "").lower()
+        if site_host:
+            allowed_hosts.add(site_host)
         host = (parsed.hostname or "").lower()
         if host not in allowed_hosts and not (is_test and host.endswith(".invalid")):
             raise ValueError(f"Action URL host '{parsed.hostname}' is not an approved destination")
@@ -1592,7 +1690,9 @@ def render_n08_pre_arrival_message(
         bal_lead = policy.balance_request_lead_days or 42
         subject = f"{test_prefix}Pre-Arrival Balance Payment Request – Rosapenna ({ref})"
         title = f"Balance Payment Request ({bal_lead} Days Prior)"
-        bal_due_date = (booking.arrival_date - dt.timedelta(days=policy.balance_due_lead_days)).isoformat()
+        bal_due_date = schedule_balance_due_date(
+            booking.arrival_date, booked_on=booking.confirmed_at, due_lead_days=policy.balance_due_lead_days
+        ).isoformat()
         bal_str = f"{booking.currency} {booking.balance_due:.2f}"
 
         plain_body = f"""{test_prefix}ROSAPENNA HOTEL & GOLF RESORT

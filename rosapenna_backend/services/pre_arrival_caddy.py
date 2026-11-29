@@ -104,7 +104,7 @@ class SandboxCaddy:
             "handoff_status": "not_sent", "brs_status": "not_sent",
         }
         result = self.rooming.bookings.update_one(
-            {"_id": fixture.reference, "synthetic": True, "fixture": row["fixture"],
+            {"_id": fixture.reference, **self.rooming.scope, "fixture": row["fixture"],
              "caddy_rounds": row["caddy_rounds"],
              "caddy_version": submission.version if "caddy_version" in row else {"$exists": False}},
             {"$inc": {"caddy_version": 1}, "$push": {"caddy_history": event}},

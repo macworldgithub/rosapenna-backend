@@ -11,3 +11,4 @@ state/
 .temp/
 .uv-cache/
 booking_api.log
+!.env.example

@@ -1,4 +1,4 @@
-"""Domain service for Ticket M05 — Live Amendment Options and Alternatives.
+﻿"""Domain service for Ticket M05 â€” Live Amendment Options and Alternatives.
 
 Evaluates proposed booking amendments against live Opera room availability and BRS
 three-course tee sheets while crediting the booking's own held allocation exactly once,
@@ -8,6 +8,7 @@ enforcing F13 package rules, and guaranteeing zero inventory mutation or holds.
 from __future__ import annotations
 
 import datetime as dt
+from rosapenna_backend.services.balance_schedule import balance_due_date as schedule_balance_due_date
 from decimal import Decimal
 import secrets
 from typing import Any, Dict, List, Optional
@@ -116,258 +117,131 @@ class MmbAmendmentService:
         rules = self._get_rules()
         current_stay = current_booking.opera_stay
         current_rounds = current_booking.brs_rounds
-        current_total = Decimal(str(current_booking.financials.get("total_amount", "1240.00")))
-        deposit_paid = Decimal(str(current_booking.financials.get("deposit_paid", "310.00")))
+        current_total = Decimal(str(current_booking.financials.get("total_amount") or "0.00"))
+        deposit_paid = Decimal(str(current_booking.financials.get("deposit_paid") or "0.00"))
 
-        # Determine target dates and room parameters
-        arr_date = (
-            request.proposed_arrival_date
-            or (dt.date.fromisoformat(current_stay.arrival_date) if isinstance(current_stay.arrival_date, str) else current_stay.arrival_date)
-            if current_stay
-            else dt.date.today() + dt.timedelta(days=60)
-        )
-        dep_date = (
-            request.proposed_departure_date
-            or (dt.date.fromisoformat(current_stay.departure_date) if isinstance(current_stay.departure_date, str) else current_stay.departure_date)
-            if current_stay
-            else arr_date + dt.timedelta(days=3)
-        )
-        nights = max(1, (dep_date - arr_date).days)
-        target_room_cat = request.proposed_room_category or (current_stay.room_category if current_stay else "Classic Room")
-        target_room_qty = request.proposed_room_quantity or (current_stay.room_quantity if current_stay else 1)
+        def _as_date(value):
+            return dt.date.fromisoformat(value) if isinstance(value, str) else value
 
-        # St. Patrick's Links rest dates / closures
-        rules = self._get_rules()
-        st_patricks_rest_days = getattr(rules, "st_patricks_rest_days", [0, 1]) or [0, 1]
-
-        alternatives: List[AmendmentOptionAlternative] = []
+        cur_arr = _as_date(current_stay.arrival_date) if current_stay else None
+        cur_dep = _as_date(current_stay.departure_date) if current_stay else None
+        arr_date = request.proposed_arrival_date or cur_arr
+        dep_date = request.proposed_departure_date or cur_dep
         warnings: List[str] = []
+        alternatives: List[AmendmentOptionAlternative] = []
+        unavailable = ComponentSourceHealth(status="unavailable", message="Live search did not run", last_synced_at=now)
+        sources_freshness = {"hotel_pms": unavailable, "golf_brs": unavailable, "pricing_engine": unavailable}
 
-        # =====================================================================
-        # Alternative 1: Retain Current Room + Shift Tee Times (AC 3: Own Held Stock)
-        # =====================================================================
-        is_same_stay = bool(
-            current_stay
-            and (
-                (dt.date.fromisoformat(current_stay.arrival_date) if isinstance(current_stay.arrival_date, str) else current_stay.arrival_date) == arr_date
-            )
-            and (
-                (dt.date.fromisoformat(current_stay.departure_date) if isinstance(current_stay.departure_date, str) else current_stay.departure_date) == dep_date
-            )
-            and current_stay.room_category == target_room_cat
-        )
+        if arr_date is None or dep_date is None or self.pricing_service is None:
+            warnings.append("Live availability could not be checked. No change can be offered right now.")
+        else:
+            nights = max(1, (dep_date - arr_date).days)
+            current_cat = (current_stay.room_category if current_stay else "").upper()
+            target_cat = (request.proposed_room_category or current_cat).upper()
+            room_qty = request.proposed_room_quantity or (current_stay.room_quantity if current_stay else 1)
+            players = max([r.players for r in (current_rounds or []) if getattr(r, "players", None)] or [2])
+            players = min(4, max(1, players))
+            same_dates = (arr_date, dep_date) == (cur_arr, cur_dep)
 
-        alt1_stay = ProposedStayOption(
-            arrival_date=arr_date,
-            departure_date=dep_date,
-            nights=nights,
-            room_category=target_room_cat,
-            room_quantity=target_room_qty,
-            is_available=True,  # Own allocation retained!
-            own_allocation_retained=is_same_stay,
-            nightly_rate="220.00",
-            stay_total=str(Decimal("220.00") * nights * target_room_qty),
-            source_freshness="Authoritative Stay Retained",
-        )
+            from rosapenna_backend.api.schemas.packages import PackageSearchRequest
 
-        alt1_golf: List[ProposedGolfRoundOption] = [
-            ProposedGolfRoundOption(
-                course_name="Old Tom Morris Links",
-                date=arr_date + dt.timedelta(days=1),
-                time="10:30",
-                players=2,
-                holes="18",
-                round_price_total="180.00",
-                is_available=True,
-                own_allocation_retained=False,
-                source_freshness="Live BRS Verified",
-            ),
-            ProposedGolfRoundOption(
-                course_name="Sandy Hills Links",
-                date=arr_date + dt.timedelta(days=2),
-                time="11:00",
-                players=2,
-                holes="18",
-                round_price_total="200.00",
-                is_available=True,
-                own_allocation_retained=False,
-                source_freshness="Live BRS Verified",
-            ),
-        ]
+            live = None
+            try:
+                live = self.pricing_service.search_stay_and_golf(PackageSearchRequest(
+                    arrival_date=arr_date, departure_date=dep_date, party_size=players,
+                    room_count=room_qty, preferred_room_category=target_cat or None,
+                ))
+            except Exception as exc:  # vendor failure must never become a fake option
+                logger.error("M05 live amendment search failed: %s", type(exc).__name__)
+                warnings.append("Live availability could not be checked. No change can be offered right now.")
 
-        alt1_new_total = Decimal(alt1_stay.stay_total) + Decimal("380.00")
-        alt1_delta = alt1_new_total - current_total
-        alt1_balance = max(Decimal("0.00"), alt1_new_total - deposit_paid)
+            if live is not None:
+                warnings.extend(live.warnings)
+                hotel_ok = bool(live.room_options)
+                golf_ok = bool(live.daily_golf_options)
+                sources_freshness = {
+                    "hotel_pms": ComponentSourceHealth(
+                        status="confirmed" if hotel_ok else "unavailable",
+                        message="Live OPERA rooms and rates read" if hotel_ok else "No live room data returned",
+                        last_synced_at=now),
+                    "golf_brs": ComponentSourceHealth(
+                        status="confirmed" if golf_ok else "unavailable",
+                        message="Live BRS tee sheets read" if golf_ok else "No live tee-sheet data returned",
+                        last_synced_at=now),
+                    "pricing_engine": ComponentSourceHealth(
+                        status="confirmed", message=f"Package rules {rules.version}", last_synced_at=now),
+                }
 
-        alternatives.append(
-            AmendmentOptionAlternative(
-                option_id="OPT-AMEND-1",
-                title="Option 1: Retain Current Room + Morning Tee Time Shifts",
-                description="Keep your confirmed room configuration and adjust your championship tee times to morning slots.",
-                stay_option=alt1_stay,
-                golf_options=alt1_golf,
-                pricing_comparison=AmendmentPricingComparison(
-                    original_package_total=format(current_total, ".2f"),
-                    new_package_total=format(alt1_new_total, ".2f"),
-                    price_delta=format(alt1_delta, "+.2f") if alt1_delta != 0 else "0.00",
-                    deposit_already_paid=format(deposit_paid, ".2f"),
-                    revised_balance_due=format(alt1_balance, ".2f"),
-                ),
-                eligibility_checks={"min_nights_passed": 2 <= nights <= 5, "min_rounds_passed": len(alt1_golf) >= 2},
-                is_complete_package=True,
-                unavailability_reasons=[],
-            )
-        )
+                # Golf plan: own held rounds first (credited once), then the earliest open live slot per day.
+                held = {(_as_date(r.date), (r.time or "")[:5]): r for r in (current_rounds or []) if getattr(r, "date", None)}
+                plan: List[ProposedGolfRoundOption] = []
+                used_days = set()
+                for day in sorted(live.daily_golf_options, key=lambda d: (d.date, d.course_id)):
+                    if len(plan) >= live.required_minimum_rounds or day.date in used_days or day.is_closed:
+                        continue
+                    own = next(((t, r) for (d, t), r in held.items() if d == day.date), None)
+                    if own and same_dates:
+                        t, r = own
+                        rate = next((Decimal(s.rate_per_player) for s in day.tee_slots if s.time[:5] == t), None)
+                        if rate is None:
+                            continue
+                        plan.append(ProposedGolfRoundOption(
+                            course_name=day.course_name, date=day.date, time=t, players=players,
+                            round_price_total=format(rate * players, ".2f"), is_available=True,
+                            own_allocation_retained=True, source_freshness="Your booked round (kept)"))
+                        used_days.add(day.date)
+                        continue
+                    slot = next((s for s in day.tee_slots if s.available_slots >= players), None)
+                    if slot is None:
+                        continue
+                    plan.append(ProposedGolfRoundOption(
+                        course_name=day.course_name, date=day.date, time=slot.time[:5], players=players,
+                        round_price_total=format(Decimal(slot.rate_per_player) * players, ".2f"),
+                        is_available=True, source_freshness="Live BRS read"))
+                    used_days.add(day.date)
+                golf_total = sum((Decimal(g.round_price_total) for g in plan), Decimal("0.00"))
+                golf_complete = len(plan) >= live.required_minimum_rounds
 
-        # =====================================================================
-        # Alternative 2: Room Category Upgrade (e.g. Deluxe Room or Superior Room)
-        # =====================================================================
-        upgrade_cat = "Superior Room" if target_room_cat == "Deluxe Room" else "Deluxe Room"
-        upgrade_nightly = Decimal("260.00")
-        upgrade_stay_total = upgrade_nightly * nights * target_room_qty
-
-        alt2_stay = ProposedStayOption(
-            arrival_date=arr_date,
-            departure_date=dep_date,
-            nights=nights,
-            room_category=upgrade_cat,
-            room_quantity=target_room_qty,
-            is_available=True,
-            own_allocation_retained=False,
-            nightly_rate=format(upgrade_nightly, ".2f"),
-            stay_total=format(upgrade_stay_total, ".2f"),
-            source_freshness="Live Opera Rate Verified",
-        )
-
-        alt2_golf: List[ProposedGolfRoundOption] = [
-            ProposedGolfRoundOption(
-                course_name="Old Tom Morris Links",
-                date=arr_date + dt.timedelta(days=1),
-                time="09:30",
-                players=2,
-                holes="18",
-                round_price_total="180.00",
-                is_available=True,
-                own_allocation_retained=True,
-                source_freshness="Retained Held Round",
-            ),
-            ProposedGolfRoundOption(
-                course_name="Sandy Hills Links",
-                date=arr_date + dt.timedelta(days=2),
-                time="10:00",
-                players=2,
-                holes="18",
-                round_price_total="200.00",
-                is_available=True,
-                own_allocation_retained=False,
-                source_freshness="Live BRS Verified",
-            ),
-        ]
-
-        alt2_new_total = upgrade_stay_total + Decimal("380.00")
-        alt2_delta = alt2_new_total - current_total
-        alt2_balance = max(Decimal("0.00"), alt2_new_total - deposit_paid)
-
-        alternatives.append(
-            AmendmentOptionAlternative(
-                option_id="OPT-AMEND-2",
-                title=f"Option 2: Upgrade to {upgrade_cat}",
-                description=f"Upgrade your accommodation to a {upgrade_cat} with enhanced ocean and links views while maintaining your golf itinerary.",
-                stay_option=alt2_stay,
-                golf_options=alt2_golf,
-                pricing_comparison=AmendmentPricingComparison(
-                    original_package_total=format(current_total, ".2f"),
-                    new_package_total=format(alt2_new_total, ".2f"),
-                    price_delta=format(alt2_delta, "+.2f"),
-                    deposit_already_paid=format(deposit_paid, ".2f"),
-                    revised_balance_due=format(alt2_balance, ".2f"),
-                ),
-                eligibility_checks={"min_nights_passed": 2 <= nights <= 5, "min_rounds_passed": len(alt2_golf) >= 2},
-                is_complete_package=True,
-                unavailability_reasons=[],
-            )
-        )
-
-        # =====================================================================
-        # Alternative 3: Three-Course Rotation (including St Patrick's Links)
-        # =====================================================================
-        st_patricks_date = arr_date + dt.timedelta(days=2)
-        # Check agronomy closure
-        is_st_patricks_resting = st_patricks_date.weekday() in st_patricks_rest_days
-
-        alt3_golf: List[ProposedGolfRoundOption] = [
-            ProposedGolfRoundOption(
-                course_name="Old Tom Morris Links",
-                date=arr_date + dt.timedelta(days=1),
-                time="09:00",
-                players=2,
-                holes="18",
-                round_price_total="180.00",
-                is_available=True,
-                source_freshness="Live BRS Verified",
-            ),
-            ProposedGolfRoundOption(
-                course_name="St Patrick's Links",
-                date=st_patricks_date,
-                time="11:30",
-                players=2,
-                holes="18",
-                round_price_total="320.00",
-                is_available=not is_st_patricks_resting,
-                source_freshness="Live BRS Agronomy Status",
-            ),
-        ]
-
-        alt3_available = not is_st_patricks_resting
-        alt3_new_total = Decimal(alt1_stay.stay_total) + Decimal("500.00")
-        alt3_delta = alt3_new_total - current_total
-        alt3_balance = max(Decimal("0.00"), alt3_new_total - deposit_paid)
-
-        alt3_reasons = []
-        if is_st_patricks_resting:
-            alt3_reasons.append("St Patrick's Links is resting for essential agronomy maintenance on this date.")
-
-        alternatives.append(
-            AmendmentOptionAlternative(
-                option_id="OPT-AMEND-3",
-                title="Option 3: Include St Patrick's Links Round",
-                description="Experience Tom Doak's modern masterpiece at St Patrick's Links as part of your amended package.",
-                stay_option=alt1_stay,
-                golf_options=alt3_golf,
-                pricing_comparison=AmendmentPricingComparison(
-                    original_package_total=format(current_total, ".2f"),
-                    new_package_total=format(alt3_new_total, ".2f"),
-                    price_delta=format(alt3_delta, "+.2f"),
-                    deposit_already_paid=format(deposit_paid, ".2f"),
-                    revised_balance_due=format(alt3_balance, ".2f"),
-                ),
-                eligibility_checks={
-                    "min_nights_passed": 2 <= nights <= 5,
-                    "min_rounds_passed": True,
-                    "agronomy_rest_passed": not is_st_patricks_resting,
-                },
-                is_complete_package=alt3_available,
-                unavailability_reasons=alt3_reasons,
-            )
-        )
-
-        sources_freshness = {
-            "hotel_pms": ComponentSourceHealth(
-                status="confirmed",
-                message="Live Opera rate and inventory verified",
-                last_synced_at=now,
-            ),
-            "golf_brs": ComponentSourceHealth(
-                status="confirmed",
-                message="Live BRS tee sheets checked for Old Tom, Sandy Hills, and St Patrick's",
-                last_synced_at=now,
-            ),
-            "pricing_engine": ComponentSourceHealth(
-                status="confirmed",
-                message="F13 package rules and seasonal caps verified",
-                last_synced_at=now,
-            ),
-        }
+                # Room options: current room on the same dates counts as available (own stock, credited once).
+                rooms = []
+                for opt in live.room_options:
+                    own_room = same_dates and opt.room_category.upper() == current_cat
+                    if opt.is_available or own_room:
+                        rooms.append((0 if opt.room_category.upper() == target_cat else 1, Decimal(opt.rate_per_night), opt, own_room))
+                rooms.sort(key=lambda item: (item[0], item[1]))
+                for index, (_, rate, opt, own_room) in enumerate(rooms[:3], start=1):
+                    stay_total = rate * nights * room_qty
+                    new_total = stay_total + golf_total
+                    delta = new_total - current_total
+                    reasons = [] if golf_complete else [
+                        f"Only {len(plan)} of the {live.required_minimum_rounds} required golf rounds are open on these dates."]
+                    alternatives.append(AmendmentOptionAlternative(
+                        option_id=f"OPT-AMEND-{index}",
+                        title=f"Option {index}: {opt.category_name}",
+                        description=f"{opt.category_name}, bed and breakfast, with {len(plan)} golf round(s).",
+                        stay_option=ProposedStayOption(
+                            arrival_date=arr_date, departure_date=dep_date, nights=nights,
+                            room_category=opt.room_category, room_quantity=room_qty, is_available=True,
+                            own_allocation_retained=own_room, nightly_rate=format(rate, ".2f"),
+                            stay_total=format(stay_total, ".2f"),
+                            source_freshness="Your booked room (kept)" if own_room else "Live OPERA read"),
+                        golf_options=plan,
+                        pricing_comparison=AmendmentPricingComparison(
+                            original_package_total=format(current_total, ".2f"),
+                            new_package_total=format(new_total, ".2f"),
+                            price_delta=format(delta, "+.2f") if delta != 0 else "0.00",
+                            deposit_already_paid=format(deposit_paid, ".2f"),
+                            revised_balance_due=format(max(Decimal("0.00"), new_total - deposit_paid), ".2f"),
+                        ),
+                        eligibility_checks={
+                            "min_nights_passed": live.status != "ineligible",
+                            "min_rounds_passed": golf_complete,
+                        },
+                        is_complete_package=golf_complete and live.status != "ineligible",
+                        unavailability_reasons=reasons,
+                    ))
+                if not alternatives:
+                    warnings.append("No room is available for these dates.")
 
         return MmbAmendmentSearchResponse(
             booking_reference=clean_ref,
@@ -421,7 +295,7 @@ class MmbAmendmentService:
 
         # 42-day balance due date rule
         arr_date = request.proposed_stay.arrival_date
-        balance_due_date = arr_date - dt.timedelta(days=42)
+        balance_due_date = schedule_balance_due_date(arr_date)
 
         # Immediate payment requirement
         today = now.date()
@@ -872,7 +746,7 @@ class MmbAmendmentService:
                 AmendmentRevalidationComponentCheck(
                     component="hotel_rooms",
                     status="failed",
-                    message=f"Nightly rate changed from €{offer.proposed_stay.nightly_rate} to €{format(new_nightly, '.2f')}.",
+                    message=f"Nightly rate changed from â‚¬{offer.proposed_stay.nightly_rate} to â‚¬{format(new_nightly, '.2f')}.",
                     checked_at=now,
                 )
             )
@@ -893,7 +767,7 @@ class MmbAmendmentService:
             AmendmentRevalidationComponentCheck(
                 component="hotel_rooms",
                 status="passed",
-                message=f"Room category '{offer.proposed_stay.room_category}' confirmed available at €{offer.proposed_stay.nightly_rate}/night.",
+                message=f"Room category '{offer.proposed_stay.room_category}' confirmed available at â‚¬{offer.proposed_stay.nightly_rate}/night.",
                 checked_at=now,
             )
         )
@@ -962,7 +836,7 @@ class MmbAmendmentService:
                 AmendmentRevalidationComponentCheck(
                     component="pricing_ledger",
                     status="failed",
-                    message=f"Payment ledger mismatch: offer recorded €{offer_dep}, current ledger has €{current_dep}.",
+                    message=f"Payment ledger mismatch: offer recorded â‚¬{offer_dep}, current ledger has â‚¬{current_dep}.",
                     checked_at=now,
                 )
             )
@@ -991,7 +865,7 @@ class MmbAmendmentService:
             AmendmentRevalidationComponentCheck(
                 component="pricing_ledger",
                 status="passed",
-                message=f"Verified payment ledger reconciled (€{current_dep} paid, revised balance €{offer.pricing_comparison.revised_balance_due}).",
+                message=f"Verified payment ledger reconciled (â‚¬{current_dep} paid, revised balance â‚¬{offer.pricing_comparison.revised_balance_due}).",
                 checked_at=now,
             )
         )
