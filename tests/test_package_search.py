@@ -43,7 +43,7 @@ def make_mock_opera_avail(arrival: dt.date, departure: dt.date) -> RoomAvailabil
                 available_rooms=5,
                 rates=[
                     RoomRatePlan(
-                        rate_plan_code="ROSA_BB_2027",
+                        rate_plan_code="RBBR",
                         rate_plan_name="Bed & Breakfast",
                         total_amount=600.0,
                         currency="EUR",
@@ -57,7 +57,7 @@ def make_mock_opera_avail(arrival: dt.date, departure: dt.date) -> RoomAvailabil
                 available_rooms=4,
                 rates=[
                     RoomRatePlan(
-                        rate_plan_code="ROSA_BB_2027",
+                        rate_plan_code="RBBR",
                         rate_plan_name="Bed & Breakfast",
                         total_amount=700.0,
                         currency="EUR",
@@ -122,7 +122,7 @@ class PackageSearchTests(unittest.TestCase):
         self.store = BookingIntentStore(self.db.booking_intents)
 
         self.mock_opera = MagicMock(spec=OperaClient)
-        self.mock_opera.get_room_availability.side_effect = lambda arrival_date, departure_date, adults, children: make_mock_opera_avail(arrival_date, departure_date)
+        self.mock_opera.get_room_availability.side_effect = lambda arrival_date, departure_date, adults, children, **kwargs: make_mock_opera_avail(arrival_date, departure_date)
 
         self.mock_cache = MagicMock(spec=TeesheetCache)
         self.mock_cache.get_course_availability.side_effect = lambda day, course_id, players: make_mock_brs_avail(
@@ -307,7 +307,8 @@ class PackageSearchTests(unittest.TestCase):
             room_count=1,
         )
         res = self.service.search_stay_and_golf(req)
-        self.assertTrue(any("Opera room availability check encountered an error" in w for w in res.warnings))
+        self.assertIn("Live room availability could not be read. Please try again or contact Reservations.", res.warnings)
+        self.assertEqual(res.room_options, [])
         self.assertEqual(res.room_options, [])
         self.assertIn(res.status, ["partial", "unavailable"])
 

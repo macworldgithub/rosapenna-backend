@@ -1811,6 +1811,7 @@ class BookingOperationEngine:
                 arrival_date=quote.arrival_date,
                 departure_date=quote.departure_date,
                 adults=guests_count,
+                rooms=total_rooms,
             )
             live_hotel_write = getattr(getattr(self.opera_client, "settings", None), "allow_live_writes", False) is True
             if live_hotel_write and room_avail.source != "opera_cloud":

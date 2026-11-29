@@ -258,6 +258,7 @@ class AvailableRoomCategoryOption(BaseModel):
     subtotal: str
     breakfast_included: bool = True
     is_available: bool
+    rate_plan_code: Optional[str] = None
 
     @field_validator("rate_per_night", "subtotal")
     @classmethod

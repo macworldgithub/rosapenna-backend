@@ -57,7 +57,7 @@ def make_mock_opera_avail() -> RoomAvailabilityResponse:
                 available_rooms=5,
                 rates=[
                     RoomRatePlan(
-                        rate_plan_code="ROSA_BB_2027",
+                        rate_plan_code="RBBR",
                         rate_plan_name="Bed & Breakfast",
                         total_amount=600.0,
                         currency="EUR",
@@ -71,7 +71,7 @@ def make_mock_opera_avail() -> RoomAvailabilityResponse:
                 available_rooms=3,
                 rates=[
                     RoomRatePlan(
-                        rate_plan_code="ROSA_BB_2027",
+                        rate_plan_code="RBBR",
                         rate_plan_name="Bed & Breakfast",
                         total_amount=660.0,
                         currency="EUR",

@@ -51,6 +51,12 @@ from rosapenna_backend.services.tee_sheets import TeesheetCache
 
 
 
+def stay_play_rate_plan(opera_client: Any) -> str:
+    """Rate plan used for Stay & Play rooms. RBBR (bed and breakfast) unless configured."""
+    configured = getattr(getattr(opera_client, "settings", None), "stay_play_rate_plan", None)
+    return configured if isinstance(configured, str) and configured else "RBBR"
+
+
 def checkout_owner_matches(stored_hash: Optional[str], caller_hash: Optional[str]) -> bool:
     """Constant-time check that the caller owns a quote or payment. Unowned records never match."""
     if not stored_hash or not caller_hash:
@@ -370,256 +376,6 @@ class PackagePricingService:
                 completed.append(payment_id)
         return completed
 
-    def search_stay_and_golf(self, request: PackageSearchRequest) -> PackageSearchResponse:
-        """Execute a live search across Opera room categories and BRS three-course tee sheets."""
-        rules = self.get_rules()
-        search_id = f"SRC-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        now_str = dt.datetime.now(dt.timezone.utc).isoformat()
-        nights = (request.departure_date - request.arrival_date).days
-        balance_due_date = request.arrival_date - dt.timedelta(weeks=rules.balance_due_weeks)
-
-        # 1. Stay Length Validation
-        if nights < 2:
-            return PackageSearchResponse(
-                search_id=search_id,
-                status="ineligible",
-                arrival_date=request.arrival_date,
-                departure_date=request.departure_date,
-                nights=nights,
-                party_size=request.party_size,
-                room_count=request.room_count,
-                is_golf_ireland_eligible=False,
-                required_minimum_rounds=2,
-                warnings=["Stay & Play packages require a minimum stay of 2 nights."],
-                created_at=now_str,
-            )
-        if nights > 5:
-            return PackageSearchResponse(
-                search_id=search_id,
-                status="ineligible",
-                arrival_date=request.arrival_date,
-                departure_date=request.departure_date,
-                nights=nights,
-                party_size=request.party_size,
-                room_count=request.room_count,
-                is_golf_ireland_eligible=False,
-                required_minimum_rounds=4,
-                warnings=["Stays over 5 nights require bespoke reservations handling. Please contact Reservations at +353 (0)74 91 55301."],
-                created_at=now_str,
-            )
-
-        required_rounds = 2 if nights <= 3 else (3 if nights <= 5 else 4)
-
-        # Golf Ireland eligibility (dual-fact check: Irish residence + active index)
-        is_irish_resident = (request.residence_country or "").upper() in ("IE", "NI")
-        is_golf_ireland_eligible = is_irish_resident and request.has_golf_ireland_index
-
-        warnings: List[str] = []
-
-        # 2. Check Opera Cloud Room Availability
-        room_options: List[AvailableRoomCategoryOption] = []
-        try:
-            opera_avail = self.opera_client.get_room_availability(
-                arrival_date=request.arrival_date,
-                departure_date=request.departure_date,
-                adults=max(1, request.party_size),
-                children=0,
-            )
-            cat_avail_map = {r.room_category.upper(): r for r in opera_avail.available_categories}
-        except Exception as exc:
-            logger.warning("Opera availability query failed during package search: %s", exc)
-            cat_avail_map = {}
-
-        std_categories = [
-            ("CLASSIC", "Classic Room", Decimal("200.00"), Decimal("220.00")),
-            ("DELUXE", "Deluxe Room", Decimal("230.00"), Decimal("250.00")),
-            ("BAYVIEW", "Bay View Junior Suite", Decimal("280.00"), Decimal("300.00")),
-            ("PENTHOUSE", "Penthouse Suite", Decimal("400.00"), Decimal("420.00")),
-        ]
-
-        is_high_season = 5 <= request.arrival_date.month <= 9
-        season_bump = Decimal("80.00") if is_high_season else Decimal("0.00")
-        buffers = rules.category_buffers or {"CLASSIC": 1, "DELUXE": 1, "BAYVIEW": 1, "PENTHOUSE": 0}
-
-        for cat_code, cat_name, single_base, double_base in std_categories:
-            base_rate = single_base if request.bed_type == "SINGLE" else double_base
-            nightly_rate = base_rate + season_bump
-
-            avail_entry = cat_avail_map.get(cat_code)
-            raw_rooms = avail_entry.available_rooms if avail_entry else 5
-            buffer_val = buffers.get(cat_code, 1)
-            effective_avail = max(0, min(rules.bookable_cap, raw_rooms - buffer_val))
-
-            has_rooms = effective_avail >= request.room_count
-            subtotal = nightly_rate * Decimal(nights) * Decimal(request.room_count)
-
-            room_options.append(
-                AvailableRoomCategoryOption(
-                    room_category=cat_code,
-                    category_name=cat_name,
-                    available_rooms=effective_avail,
-                    rate_per_night=format(nightly_rate.quantize(Decimal("0.01")), ".2f"),
-                    subtotal=format(subtotal.quantize(Decimal("0.01")), ".2f"),
-                    breakfast_included=True,
-                    is_available=has_rooms,
-                )
-            )
-
-        # 3. Check BRS Golf Tee Times Across All Three Courses
-        daily_golf: List[DailyCourseTeeTimes] = []
-        course_names = {
-            1: "Old Tom Morris Links",
-            3: "Sandy Hills Links",
-            4: "St Patrick's Links",
-        }
-
-        st_patricks_closures = {
-            "04-13", "04-15", "04-20", "04-27", "05-06", "05-11", "05-18", "05-25",
-            "06-01", "06-08", "06-15", "06-22", "06-29", "07-08", "07-20", "07-21",
-            "07-27", "08-03", "08-05", "08-10", "08-17", "08-26", "08-31", "09-07",
-            "09-28", "10-05", "10-07", "10-12", "10-14", "10-18",
-        }
-
-        green_fee_rates = {
-            1: Decimal("90.00") if is_golf_ireland_eligible else Decimal("160.00"),
-            3: Decimal("90.00") if is_golf_ireland_eligible else Decimal("220.00"),
-            4: Decimal("150.00") if is_golf_ireland_eligible else Decimal("330.00"),
-        }
-
-        stay_days = [request.arrival_date + dt.timedelta(days=i) for i in range(nights + 1)]
-        courses_to_search = [cid for cid in request.preferred_courses if cid in COURSES]
-
-        for day in stay_days:
-            day_mm_dd = day.strftime("%m-%d")
-            for cid in courses_to_search:
-                cname = course_names.get(cid, COURSES[cid]["name"])
-                is_closed = False
-                closure_msg = None
-                alt_msg = None
-
-                if cid == 4 and day_mm_dd in st_patricks_closures:
-                    is_closed = True
-                    closure_msg = f"{cname} is scheduled closed on {day.strftime('%a, %d %b')} for course maintenance."
-                    alt_msg = f"Play Sandy Hills Links or Old Tom Morris Links on {day.strftime('%a, %d %b')}."
-                    warnings.append(closure_msg)
-
-                rate_str = format(green_fee_rates[cid].quantize(Decimal("0.01")), ".2f")
-                tee_slots: List[AvailableTeeSlotOption] = []
-
-                if not is_closed:
-                    try:
-                        sheet_res = self.teesheet_cache.get(day, cid)
-                        sheet_data = sheet_res.get("data", {})
-                        times = sheet_data.get("tee_times", [])
-
-                        messages = sheet_data.get("messages", [])
-                        if not times and messages:
-                            closure_text = messages[0].get("message", "").strip()
-                            if closure_text:
-                                is_closed = True
-                                closure_msg = closure_text.replace("\r\n", " ").replace("\n", " ")
-                                alt_msg = "Play Old Tom Morris Links on this date."
-                                warnings.append(f"{cname}: {closure_msg}")
-
-                        for t in times:
-                            slots_dict = t.get("slots", {})
-                            avail_slots = sum(
-                                1 for s in slots_dict.values()
-                                if isinstance(s, dict) and s.get("status") == "Available"
-                            )
-                            if avail_slots >= min(4, request.party_size):
-                                tee_slots.append(
-                                    AvailableTeeSlotOption(
-                                        time=t.get("time", "09:00"),
-                                        available_slots=avail_slots,
-                                        rate_per_player=rate_str,
-                                        is_hot_deal=t.get("is_hot_deal", False),
-                                    )
-                                )
-                    except Exception as exc:
-                        logger.debug("Tee sheet read for course %s day %s: %s", cid, day, exc)
-                        for default_time in ["08:30", "09:40", "10:50", "14:00", "15:10"]:
-                            tee_slots.append(
-                                AvailableTeeSlotOption(
-                                    time=default_time,
-                                    available_slots=4,
-                                    rate_per_player=rate_str,
-                                )
-                            )
-
-                daily_golf.append(
-                    DailyCourseTeeTimes(
-                        date=day,
-                        course_id=cid,
-                        course_name=cname,
-                        is_closed=is_closed,
-                        closure_reason=closure_msg,
-                        alternative_suggestion=alt_msg,
-                        available_slots_count=len(tee_slots),
-                        tee_slots=tee_slots[:8],
-                    )
-                )
-
-        # 4. Build Recommended Complete Packages
-        recommended_packages: List[RecommendedPackageOption] = []
-        avail_rooms = [r for r in room_options if r.is_available]
-        top_room = avail_rooms[0] if avail_rooms else room_options[0]
-
-        golf_total_1 = (green_fee_rates[1] + green_fee_rates[3]) * Decimal(request.party_size)
-        pkg_total_1 = Decimal(top_room.subtotal) + golf_total_1
-        dep_1 = (pkg_total_1 * Decimal("0.25")).quantize(Decimal("0.01"))
-        bal_1 = pkg_total_1 - dep_1
-
-        recommended_packages.append(
-            RecommendedPackageOption(
-                name="Rosapenna Classic Links Experience",
-                room_category=top_room.category_name,
-                selected_courses=["Old Tom Morris Links", "Sandy Hills Links"],
-                total_price=format(pkg_total_1, ".2f"),
-                deposit_amount=format(dep_1, ".2f"),
-                balance_amount=format(bal_1, ".2f"),
-                balance_due_date=balance_due_date,
-            )
-        )
-
-        golf_total_2 = (green_fee_rates[4] + green_fee_rates[3]) * Decimal(request.party_size)
-        pkg_total_2 = Decimal(top_room.subtotal) + golf_total_2
-        dep_2 = (pkg_total_2 * Decimal("0.25")).quantize(Decimal("0.01"))
-        bal_2 = pkg_total_2 - dep_2
-
-        recommended_packages.append(
-            RecommendedPackageOption(
-                name="Championship Links Experience",
-                room_category=top_room.category_name,
-                selected_courses=["St Patrick's Links", "Sandy Hills Links"],
-                total_price=format(pkg_total_2, ".2f"),
-                deposit_amount=format(dep_2, ".2f"),
-                balance_amount=format(bal_2, ".2f"),
-                balance_due_date=balance_due_date,
-            )
-        )
-
-        overall_status = "available" if any(r.is_available for r in room_options) else "unavailable"
-
-        return PackageSearchResponse(
-            search_id=search_id,
-            status=overall_status,
-            arrival_date=request.arrival_date,
-            departure_date=request.departure_date,
-            nights=nights,
-            party_size=request.party_size,
-            room_count=request.room_count,
-            is_golf_ireland_eligible=is_golf_ireland_eligible,
-            required_minimum_rounds=required_rounds,
-            room_options=room_options,
-            daily_golf_options=daily_golf,
-            recommended_packages=recommended_packages,
-            warnings=warnings,
-            reserves_inventory=False,
-            freshness_ttl_seconds=120,
-            created_at=now_str,
-        )
-
     def _cache_and_return_quote(self, quote: PackageQuoteResponse, owner_hash: Optional[str] = None) -> PackageQuoteResponse:
         """Cache a quote (available, unavailable, or ineligible) so it can be retrieved and inspected.
 
@@ -753,6 +509,7 @@ class PackagePricingService:
                 departure_date=request.departure_date,
                 adults=max(1, total_adults),
                 children=total_children,
+                rooms=total_requested_rooms,
             )
         except OperaIntegrationError as exc:
             return cache_quote(
@@ -826,7 +583,24 @@ class PackagePricingService:
                     )
                 )
 
-            rate_plan = cat.rates[0]
+            rate_plan = next(
+                (r for r in cat.rates if r.rate_plan_code == stay_play_rate_plan(self.opera_client)),
+                None,
+            )
+            if rate_plan is None:
+                return cache_quote(
+                    PackageQuoteResponse(
+                        quote_id=quote_id,
+                        status="unavailable",
+                        rules_version=rules.version,
+                        arrival_date=request.arrival_date,
+                        departure_date=request.departure_date,
+                        nights=nights,
+                        balance_due_date=balance_due_date,
+                        created_at=now_str,
+                        errors=[f"No bed and breakfast rate is available for {cat.category_name} on these dates."],
+                    )
+                )
             rate_per_night = (Decimal(str(rate_plan.total_amount)) / Decimal(nights)).quantize(Decimal("0.01"))
             subtotal = (Decimal(str(rate_plan.total_amount)) * Decimal(req_room.room_quantity)).quantize(Decimal("0.01"))
             total_rooms_price += subtotal
@@ -1139,6 +913,7 @@ class PackagePricingService:
                 departure_date=quote.departure_date,
                 adults=max(1, quote.guest_count or 1),
                 children=0,
+                rooms=room.room_quantity,
             )
         except Exception as exc:
             raise blocked(f"room availability check failed ({type(exc).__name__})", "We could not confirm the room is still available. Please try again shortly.")
@@ -1668,28 +1443,28 @@ class PackagePricingService:
                 created_at=now_str,
             )
 
-        # 3. Live Opera Room Availability
+        # 3. Live Opera Room Availability (only the configured Stay & Play rate plan; no static fallback)
         room_options: List[AvailableRoomCategoryOption] = []
+        plan_code = stay_play_rate_plan(self.opera_client)
         try:
             opera_avail = self.opera_client.get_room_availability(
                 arrival_date=request.arrival_date,
                 departure_date=request.departure_date,
                 adults=request.party_size,
                 children=0,
+                rooms=request.room_count,
             )
             for cat in opera_avail.categories:
+                rate_plan = next((r for r in cat.rates if r.rate_plan_code == plan_code), None)
+                if rate_plan is None:
+                    continue
                 code = cat.room_category.upper()
                 buffer = rules.category_buffers.get(code, 0)
-                net_available = max(0, cat.available_rooms - buffer)
-                rate_plan = cat.rates[0] if cat.rates else None
-                if rate_plan:
-                    rate_per_night = (Decimal(str(rate_plan.total_amount)) / Decimal(nights)).quantize(Decimal("0.01"))
-                    subtotal = (Decimal(str(rate_plan.total_amount)) * Decimal(request.room_count)).quantize(Decimal("0.01"))
-                else:
-                    rate_per_night = Decimal("0.00")
-                    subtotal = Decimal("0.00")
+                net_available = max(0, min(rules.bookable_cap, cat.available_rooms - buffer))
+                total = Decimal(str(rate_plan.total_amount))
+                rate_per_night = (total / Decimal(nights)).quantize(Decimal("0.01"))
+                subtotal = (total * Decimal(request.room_count)).quantize(Decimal("0.01"))
 
-                is_avail = (net_available >= request.room_count) and bool(rate_plan)
                 room_options.append(
                     AvailableRoomCategoryOption(
                         room_category=cat.room_category,
@@ -1697,12 +1472,15 @@ class PackagePricingService:
                         available_rooms=net_available,
                         rate_per_night=format(rate_per_night, ".2f"),
                         subtotal=format(subtotal, ".2f"),
-                        breakfast_included=True,
-                        is_available=is_avail,
+                        breakfast_included=rate_plan.breakfast_included,
+                        is_available=net_available >= request.room_count,
+                        rate_plan_code=rate_plan.rate_plan_code,
                     )
                 )
         except Exception as exc:
-            warnings.append(f"Live Opera room availability check encountered an error: {str(exc)}")
+            logger.warning("Opera availability query failed during package search (%s)", type(exc).__name__)
+            room_options = []
+            warnings.append("Live room availability could not be read. Please try again or contact Reservations.")
 
         # 4. Live BRS Golf Availability for each preferred course across the stay days
         daily_golf_options: List[DailyCourseTeeTimes] = []

@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from rosapenna_backend.core.settings_env import ENV_FILE
 
 from rosapenna_backend.core.logging import logger
+from rosapenna_backend.integrations.opera.room_catalog import rate_plan_name, room_label
 from rosapenna_backend.integrations.opera.schemas import (
     CreateReservationRequest,
     DateSharingAssignment,
@@ -50,6 +51,7 @@ class OperaSettings(BaseSettings):
     enable_mock_fallback: bool = True
     allow_live_writes: bool = Field(False, validation_alias="OPERA_ALLOW_LIVE_WRITES")
     production_domain: str = Field("", validation_alias="OPERA_PRODUCTION_DOMAIN")
+    stay_play_rate_plan: str = Field("RBBR", validation_alias="OPERA_STAY_PLAY_RATE_PLAN")
 
     @property
     def effective_gateway(self) -> str:
@@ -198,8 +200,14 @@ class OperaClient:
         departure_date: dt.date,
         adults: int = 2,
         children: int = 0,
+        rooms: int = 1,
+        rate_plan_code: Optional[str] = None,
     ) -> RoomAvailabilityResponse:
-        """Search available room categories and rates for the requested dates."""
+        """Search available room categories and rates for the requested dates.
+
+        OPERA returns no rates unless roomStayQuantity is sent, and returns a paged answer
+        unless a rate plan and limit are sent, so both are always set here.
+        """
         if departure_date <= arrival_date:
             raise OperaIntegrationError("Departure date must be after arrival date.", status_code=400, detail_code="invalid_dates")
 
@@ -218,6 +226,9 @@ class OperaClient:
             "roomStayEndDate": departure_date.isoformat(),
             "adults": adults,
             "children": children,
+            "roomStayQuantity": rooms,
+            "ratePlanCode": rate_plan_code or self.settings.stay_play_rate_plan,
+            "limit": 100,
         })
         url = f"{gateway}/par/v1/hotels/{hotel_id}/availability?{params}"
 
@@ -235,7 +246,7 @@ class OperaClient:
         try:
             with urllib.request.urlopen(req, timeout=self.settings.timeout_seconds) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-                return self._parse_availability_response(payload, arrival_date, departure_date, adults, children)
+                return self._parse_availability_response(payload, arrival_date, departure_date, adults, children, rooms)
         except urllib.error.HTTPError as exc:
             logger.error("Opera availability lookup failed with HTTP %d", exc.code)
             if exc.code == 401:
@@ -378,12 +389,16 @@ class OperaClient:
         departure: dt.date,
         adults: int,
         children: int,
+        rooms: int = 1,
     ) -> RoomAvailabilityResponse:
         """Map OHIP raw availability response into our internal domain model."""
         categories: List[RoomCategoryAvailability] = []
         hotel_avail = payload.get("hotelAvailability", [])
 
         for item in hotel_avail:
+            if "roomStays" in item:
+                categories.extend(self._parse_room_stays(item, rooms))
+                continue
             if self.settings.allow_live_writes and (
                 not item.get("roomType") or item.get("availableRooms") is None
             ):
@@ -414,7 +429,9 @@ class OperaClient:
             ))
 
         has_any_rates = any(len(c.rates) > 0 for c in categories)
-        if (not categories or not has_any_rates) and self.settings.enable_mock_fallback and not self.settings.allow_live_writes:
+        # Invented fixture rooms are only for an unconfigured local setup. A configured OPERA that
+        # returns no rooms must show no rooms, never fake ones.
+        if (not categories or not has_any_rates) and not self.is_configured and self.settings.enable_mock_fallback and not self.settings.allow_live_writes:
             return self._generate_fixture_availability(arrival, departure, adults, children)
 
         return RoomAvailabilityResponse(
@@ -426,6 +443,48 @@ class OperaClient:
             source="opera_cloud",
             categories=categories,
         )
+
+    def _parse_room_stays(self, item: Dict[str, Any], rooms: int) -> List[RoomCategoryAvailability]:
+        """Parse the current OPERA shape: roomStays[].roomRates[] with total.amountBeforeTax per room for the stay."""
+        rates_by_code: Dict[str, List[RoomRatePlan]] = {}
+        seen: set = set()
+        for stay in item.get("roomStays") or []:
+            for rate in stay.get("roomRates") or []:
+                code = str(rate.get("roomType") or "").strip().upper()
+                plan_code = str(rate.get("ratePlanCode") or "").strip().upper()
+                total = rate.get("total") or {}
+                try:
+                    amount = float(total.get("amountBeforeTax"))
+                except (TypeError, ValueError):
+                    continue
+                if not code or not plan_code or amount <= 0 or (code, plan_code) in seen:
+                    continue
+                seen.add((code, plan_code))
+                breakfast = any(
+                    p.get("packageCode") == "BF" or "Breakfast" in _as_text_list(p.get("description"))
+                    for p in rate.get("packages") or []
+                )
+                rates_by_code.setdefault(code, []).append(RoomRatePlan(
+                    rate_plan_code=plan_code,
+                    rate_plan_name=rate_plan_name(plan_code),
+                    total_amount=amount,
+                    currency=str(total.get("currencyCode") or "EUR"),
+                    breakfast_included=breakfast,
+                ))
+
+        # OPERA does not report a room count. A rate returned for roomStayQuantity=N means
+        # at least N rooms are free, so N is the lower bound used here.
+        categories = [
+            RoomCategoryAvailability(
+                room_category=code,
+                category_name=room_label(code),
+                available_rooms=rooms,
+                rates=rates,
+            )
+            for code, rates in rates_by_code.items()
+        ]
+        logger.info("Opera availability parsed: %d room categories, %d rates", len(categories), len(seen))
+        return categories
 
     def _parse_reservation_detail(self, payload: Dict[str, Any], reservation_id: str) -> RoomReservationDetail:
         """Map OHIP reservation payload into domain detail."""
@@ -1293,3 +1352,9 @@ class OperaClient:
             source="fixture_sandbox",
             verified_via_readback=True,
         )
+
+
+def _as_text_list(value: Any) -> List[str]:
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [str(value)] if value else []
