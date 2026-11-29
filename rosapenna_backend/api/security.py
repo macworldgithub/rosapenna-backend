@@ -4,14 +4,14 @@ import hmac
 import ipaddress
 import threading
 import time
-from collections import defaultdict, deque
-from typing import Dict, Optional
+from collections import OrderedDict, deque
+from typing import Optional
 
 from fastapi import Depends, Header, HTTPException, Request
 
 from rosapenna_backend.config import settings
 
-_rate_buckets: Dict[str, deque] = defaultdict(deque)
+_rate_buckets: OrderedDict[str, deque[float]] = OrderedDict()
 _rate_lock = threading.Lock()
 
 
@@ -52,14 +52,20 @@ def rate_limit(request: Request):
                 client_ip = str(candidate_ip)
     except ValueError:
         client_ip = peer_ip
-    now = time.monotonic()
-    window = 60.0
     with _rate_lock:
-        bucket = _rate_buckets[client_ip]
-        while bucket and now - bucket[0] > window:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        while _rate_buckets:
+            oldest_client, oldest_bucket = next(iter(_rate_buckets.items()))
+            if oldest_bucket[-1] >= cutoff:
+                break
+            del _rate_buckets[oldest_client]
+        bucket = _rate_buckets.setdefault(client_ip, deque())
+        while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= settings.rate_limit_per_minute:
             raise HTTPException(status_code=429, detail="Rate limit exceeded, slow down")
         bucket.append(now)
+        _rate_buckets.move_to_end(client_ip)
 
 COMMON_DEPS = [Depends(rate_limit), Depends(verify_api_key)]

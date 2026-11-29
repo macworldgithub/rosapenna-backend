@@ -1,0 +1,34 @@
+[Unit]
+Description=Rosapenna Booking API
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=rosapenna-backend
+Group=rosapenna-backend
+WorkingDirectory=/var/www/rosapenna-backend/state/current
+EnvironmentFile=/etc/rosapenna-backend/production.env
+Environment=BOOKING_IGNORE_ENV_FILE=1
+Environment=BOOKING_LOG_FILE=
+Environment=BOOKING_DIAGNOSTICS_DIR=/var/lib/rosapenna-backend/diagnostics
+Environment=PLAYWRIGHT_BROWSERS_PATH=/var/cache/rosapenna-backend/chromium
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/var/www/rosapenna-backend/state/current/.venv/bin/python -c 'from rosapenna_backend.config import settings; assert settings.environment == "production", "BOOKING_ENVIRONMENT must be production"'
+# The tee-sheet cache, browser sessions and rate limiter are process-local.
+ExecStart=/var/www/rosapenna-backend/state/current/.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 4040 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-server-header --no-access-log --timeout-graceful-shutdown 180
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=210
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=rosapenna-backend
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

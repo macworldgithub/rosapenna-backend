@@ -5,6 +5,8 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
+from pymongo.errors import DuplicateKeyError
+
 from rosapenna_backend.api.schemas.availability import (
     BrsCourseAvailabilityResponse,
     BrsSlotRate,

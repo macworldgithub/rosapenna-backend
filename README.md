@@ -34,7 +34,7 @@ Run the following commands from the `rosapenna-backend` directory:
 uv sync
 
 # 2. Configure environment variables
-test -e .env || cp .example.env .env
+test -e .env || cp .env.example .env
 
 # 3. Install Playwright browser dependencies
 uv run playwright install chromium
@@ -61,6 +61,8 @@ Edit `.env` to configure your local settings:
 ---
 
 ## Running the API
+
+For the Ubuntu VPS, see the [production deployment guide](docs/PRODUCTION-RUN.md#ubuntu-vps).
 
 ### Development Mode (with hot-reload)
 

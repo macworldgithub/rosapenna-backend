@@ -9,6 +9,11 @@ router = APIRouter()
 
 
 @router.get(
+    "/health",
+    tags=["health"],
+    summary="Check API liveness",
+)
+@router.get(
     "/",
     tags=["health"],
     summary="Root service status probe",

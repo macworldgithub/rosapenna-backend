@@ -179,6 +179,19 @@ class ServerSecurityTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status_code, 429)
             self.assertIn("Rate limit exceeded", ctx.exception.detail)
 
+    def test_rate_limiter_discards_inactive_clients(self):
+        strict_settings = Settings(environment="production", security_bypass_in_dev=False)
+        first = make_mock_request(client_ip="192.168.1.100")
+        second = make_mock_request(client_ip="192.168.1.101")
+        with (
+            patch("rosapenna_backend.api.security.settings", strict_settings),
+            patch("rosapenna_backend.api.security.time.monotonic", side_effect=[0, 40, 61]),
+        ):
+            rate_limit(first)
+            rate_limit(second)
+            rate_limit(second)
+        self.assertEqual(list(_rate_buckets), ["192.168.1.101"])
+
     def test_request_body_size_limit_rejection(self):
         """Middleware rejects request bodies that exceed max_bytes with HTTP 413."""
         async def dummy_app(scope, receive, send):
