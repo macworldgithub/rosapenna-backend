@@ -13,3 +13,6 @@ state/
 .uv-cache/
 booking_api.log
 !.env.example
+
+# Local tee-sheet sync logs
+logs/

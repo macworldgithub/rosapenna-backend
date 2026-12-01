@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     teesheet_days: int = Field(365, ge=1, le=500)
     teesheet_refresh_hour: int = Field(5, ge=0, le=23)
     teesheet_refresh_enabled: bool = True
+    # "live" reads BRS on each search. "database" reads only the tee_sheets snapshot written by
+    # scripts/sync_tee_sheets.py (used while BRS blocks the production server, 2026-12-01).
+    teesheet_source: str = Field("live", pattern=r"^(live|database)$")
     intents_collection: str = Field("booking_intents", pattern=r"^[a-z][a-z0-9_]{0,63}$")
 
     payment_mode: str = Field(

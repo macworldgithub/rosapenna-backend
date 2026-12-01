@@ -107,7 +107,10 @@ def create_app() -> FastAPI:
         cache = None
         try:
             cache = await run_in_threadpool(
-                TeesheetCache, database, settings.teesheet_days, settings.teesheet_refresh_hour,
+                lambda: TeesheetCache(
+                    database, settings.teesheet_days, settings.teesheet_refresh_hour,
+                    source=settings.teesheet_source,
+                ),
             )
             store = await run_in_threadpool(
                 BookingIntentStore, database[settings.intents_collection],

@@ -37,7 +37,13 @@ class TeesheetCache:
         reader_factory=BrsReader,
         now=None,
         ttl_seconds=60,
+        source="live",
     ):
+        if source not in {"live", "database"}:
+            raise ValueError("Tee-sheet source must be 'live' or 'database'.")
+        if source == "database" and database is None:
+            raise ValueError("Tee-sheet source 'database' needs a database.")
+        self.source = source
         self.days = days
         self.refresh_hour = refresh_hour
         self.reader_factory = reader_factory
@@ -102,8 +108,13 @@ class TeesheetCache:
         }
 
     def get(self, day, course_id, *, force_refresh=False):
-        """Return cached sheet if fresh within ttl_seconds; otherwise fetch live from BRS."""
+        """Return cached sheet if fresh within ttl_seconds; otherwise fetch live from BRS.
+
+        In "database" mode BRS is never called: the synced snapshot is returned as it is.
+        """
         self.check_selection(day, course_id)
+        if self.source == "database":
+            return self._get_synced(day, course_id)
         key = (str(day), course_id)
         now_dt = self.now()
 
@@ -144,6 +155,34 @@ class TeesheetCache:
                 "stale": False,
                 "live": True,
                 "storage": "in_memory",
+                "ttl_seconds": self.ttl_seconds,
+                "window_start": str(start),
+                "window_end": str(end),
+                "timezone": "Europe/Dublin",
+                "last_run": None,
+            },
+        }
+
+    def _get_synced(self, day, course_id):
+        doc = self.sheets.find_one({"day": str(day), "course_id": course_id}, {"_id": 0})
+        if not doc or not isinstance(doc.get("data"), dict):
+            raise BrsIntegrationError(
+                f"Tee times for {COURSES[course_id]['name']} on {day} have not been synced yet.",
+                status_code=503, detail_code="teesheet_not_synced",
+            )
+        fetched_at = doc["fetched_at"]
+        if isinstance(fetched_at, str):
+            fetched_at = datetime.fromisoformat(fetched_at)
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+        start, end = self.window()
+        return {
+            "data": doc["data"],
+            "cache": {
+                "fetched_at": fetched_at.isoformat(),
+                "stale": False,
+                "live": False,
+                "storage": "database",
                 "ttl_seconds": self.ttl_seconds,
                 "window_start": str(start),
                 "window_end": str(end),
