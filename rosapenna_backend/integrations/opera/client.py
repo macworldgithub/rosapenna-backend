@@ -235,41 +235,6 @@ class OperaClient:
         }
         if all_rate_plans:
             query.pop("ratePlanCode")
-        result = self._fetch_availability(gateway, hotel_id, app_key, token, query, arrival_date, departure_date, adults, children, rooms)
-        if all_rate_plans or result.categories:
-            return result
-        return self._winter_zero_rate_fallback(result, query, arrival_date, departure_date, adults, children, rooms)
-
-    def _winter_zero_rate_fallback(self, result, query, arrival_date, departure_date, adults, children, rooms):
-        """No stay-play price for the whole stay (for example winter): offer the free rooms at EUR 0.
-
-        Owner decision 2026-12-01: when OPERA has rooms with only zero-price plans (COMP, HOUSE, FIX ME)
-        and no priced stay-play rate, show them at EUR 0 under the stay-play plan code. The booking
-        is written with that plan and a staff note to set the room price. Only applies when the plan
-        has no price at all for the stay, so a sold-out room in season is never offered for free.
-        """
-        plan_code = query["ratePlanCode"]
-        every_plan = self.get_room_availability(
-            arrival_date, departure_date, adults=adults, children=children, rooms=rooms, all_rate_plans=True,
-        )
-        if every_plan.categories or not every_plan.unpriced_room_codes:
-            return result  # priced plans exist (not a closed season) or no rooms at all
-        categories = [
-            RoomCategoryAvailability(
-                room_category=code,
-                category_name=room_label(code),
-                available_rooms=rooms,
-                rates=[RoomRatePlan(
-                    rate_plan_code=plan_code, rate_plan_name=rate_plan_name(plan_code),
-                    total_amount=0.0, currency="EUR", breakfast_included=True,
-                )],
-            )
-            for code in every_plan.unpriced_room_codes
-        ]
-        logger.info("Opera availability: no %s price for the stay; offering %d rooms at EUR 0", plan_code, len(categories))
-        return result.model_copy(update={"categories": categories, "winter_zero_rate": True, "unpriced_room_types": 0, "unpriced_room_codes": []})
-
-    def _fetch_availability(self, gateway, hotel_id, app_key, token, query, arrival_date, departure_date, adults, children, rooms):
         params = urllib.parse.urlencode(query)
         url = f"{gateway}/par/v1/hotels/{hotel_id}/availability?{params}"
 
@@ -491,7 +456,6 @@ class OperaClient:
             source="opera_cloud",
             categories=categories,
             unpriced_room_types=len(unpriced - {c.room_category.upper() for c in categories}),
-            unpriced_room_codes=sorted(unpriced - {c.room_category.upper() for c in categories}),
         )
 
     def _parse_room_stays(self, item: Dict[str, Any], rooms: int) -> List[RoomCategoryAvailability]:

@@ -37,10 +37,6 @@ class RoomAvailabilityResponse(BaseModel):
     categories: List[RoomCategoryAvailability] = Field(default_factory=list)
     # Room types OPERA returned with only zero-price plans (COMP, HOUSE...): rooms exist, no public rate.
     unpriced_room_types: int = 0
-    unpriced_room_codes: List[str] = Field(default_factory=list)
-    # True when the stay-play plan had no price for the whole stay, so free rooms are offered at EUR 0
-    # under that plan (owner decision 2026-12-01). Staff set the room price in OPERA later.
-    winter_zero_rate: bool = False
 
 
 class RoomOccupant(BaseModel):
