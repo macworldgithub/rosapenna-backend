@@ -386,6 +386,49 @@ class SafeBookingOperationEngineTests(unittest.TestCase):
         self.assertEqual(result.status, "unconfirmed_reconciliation")
         self.assertFalse(self.brs_client._sandbox_rounds)
 
+    def _run_production_prommt_payment(self, prommt_mode):
+        self.pricing_service.settings = SimpleNamespace(environment="production", payment_mode="prommt_live")
+        self.sample_payment.update(
+            evidence_source="prommt", is_test=prommt_mode == "TEST", prommt_mode=prommt_mode,
+            additional_guests=[{"first_name": "Test", "last_name": "Player"}],
+        )
+        self.pricing_service._payments_cache[self.sample_payment["payment_id"]] = self.sample_payment
+        self.brs_settings.allow_live_writes = True
+        self.opera_settings.allow_live_writes = True
+        with (
+            patch.object(OperaClient, "is_configured", True),
+            patch.object(self.brs_client, "require_live_booking_writes"),
+            patch.object(self.engine, "_revalidate_quote_inventory_and_pricing", return_value=(True, None)),
+            patch.object(
+                self.opera_client, "create_reservation",
+                side_effect=self.opera_client._generate_fixture_write_result,
+            ) as hotel,
+            patch.object(
+                self.brs_client, "create_round",
+                side_effect=BrsWriteError("Test stopped at the real BRS boundary."),
+            ) as golf,
+        ):
+            self.engine.execute_operation(ExecuteBookingOperationRequest(
+                idempotency_key=f"production_prommt_{prommt_mode.lower()}",
+                operation_type="new_booking",
+                payment_id=self.sample_payment["payment_id"],
+                quote_id=self.sample_quote.quote_id,
+            ))
+        return hotel, golf
+
+    def test_production_prommt_test_mode_books_live_and_marks_test(self):
+        hotel, golf = self._run_production_prommt_payment("TEST")
+        hotel.assert_called_once()
+        golf.assert_called_once()
+        self.assertIn("TEST BOOKING", hotel.call_args.kwargs["request"].special_requests)
+        self.assertEqual(golf.call_args.kwargs["reservation_name"], "TEST - Jack Nicklaus")
+
+    def test_production_prommt_live_mode_has_no_test_marks(self):
+        hotel, golf = self._run_production_prommt_payment("LIVE")
+        hotel.assert_called_once()
+        self.assertIsNone(hotel.call_args.kwargs["request"].special_requests)
+        self.assertNotIn("reservation_name", golf.call_args.kwargs)
+
     def test_prommt_test_payment_cannot_enter_live_brs_path(self):
         self.pricing_service.settings = SimpleNamespace(environment="test", payment_mode="prommt_test")
         self.sample_payment.update(evidence_source="prommt", is_test=True)

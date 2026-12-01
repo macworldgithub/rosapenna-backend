@@ -101,13 +101,21 @@ def preview_staff_tee_time(
 def book_staff_tee_time(
     storage_state: Path | None, *, course_id: int, day: date, at: time, players: Sequence[str],
     credentials: tuple[SecretStr, SecretStr] | None = None,
+    reservation_name: str | None = None,
 ) -> str:
-    """Save one empty tee time and return its BRS booking reference after a fresh read."""
+    """Save one empty tee time and return its BRS booking reference after a fresh read.
+
+    reservation_name labels the booking on the staff sheet (for example "TEST - <lead>");
+    it defaults to the lead player's name.
+    """
+    reservation_name = (reservation_name or (players[0] if players else "")).strip()
     if not 1 <= len(players) <= 4 or any(
         not name.strip() or len(name) > 201 or any(ord(char) < 32 for char in name)
         for name in players
     ):
         raise BrsConflictError("The player list cannot be entered on the staff sheet.")
+    if not reservation_name or len(reservation_name) > 201 or any(ord(char) < 32 for char in reservation_name):
+        raise BrsConflictError("The reservation name cannot be entered on the staff sheet.")
 
     path, external_course = _staff_sheet_course(course_id)
     details_path = path.removesuffix("day.php") + "stt.php"
@@ -171,7 +179,7 @@ def book_staff_tee_time(
                 if reference != "0" or form.locator("#ReservationName").input_value().strip():
                     raise BrsConflictError("BRS already has a booking for this tee time.")
 
-                form.locator("#ReservationName").fill(players[0])
+                form.locator("#ReservationName").fill(reservation_name)
                 form.locator("#ReservationType").select_option(label="Member")
                 _show_staff_players(form)
                 for index, name in enumerate(players, 1):
@@ -201,7 +209,7 @@ def book_staff_tee_time(
                 _show_staff_players(form)
                 if (
                     not sent or reference == "0"
-                    or form.locator("#ReservationName").input_value().strip() != players[0]
+                    or form.locator("#ReservationName").input_value().strip() != reservation_name
                     or form.locator("#ReservationType option:checked").inner_text().strip() != "Member"
                     or any(
                         form.locator(f'[name="Player{index}"]').input_value().strip() != name

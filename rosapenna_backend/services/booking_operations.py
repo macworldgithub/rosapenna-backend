@@ -555,7 +555,17 @@ class BookingOperationEngine:
             and getattr(brs_settings, "allow_live_writes", None) is True
             and getattr(self.email_service.settings, "allow_live_send", None) is False
         )
-        if (payment_doc.get("evidence_source") == "simulation"
+        # Production with the Prommt account in TEST mode (switched on the Prommt website):
+        # the TEST payment books live OPERA and BRS, marked as a test booking for staff.
+        production_prommt_test = (
+            environment in {"staging", "production"}
+            and payment_mode == "prommt_live"
+            and payment_doc.get("evidence_source") == "prommt"
+            and payment_doc.get("is_test") is True
+            and payment_doc.get("prommt_mode") == "TEST"
+        )
+        if not production_prommt_test and (
+                payment_doc.get("evidence_source") == "simulation"
                 or payment_doc.get("is_test") is True
                 or payment_mode in {"simulation", "prommt_test"}):
             run_id = getattr(settings, "simulation_run_id", None)
@@ -619,7 +629,7 @@ class BookingOperationEngine:
 
             if not live_vendor_test and (
                 payment_doc.get("evidence_source") != "prommt"
-                or payment_doc.get("is_test") is not False
+                or (payment_doc.get("is_test") is not False and not production_prommt_test)
                 or getattr(opera_settings, "allow_live_writes", False) is not True
             ):
                 return self._fail_to_reconciliation(
@@ -760,6 +770,8 @@ class BookingOperationEngine:
                     payment_doc=payment_doc,
                 )
             staff_options["staff_players"] = staff_players
+            if production_prommt_test:
+                staff_options["reservation_name"] = f"TEST - {staff_players[0]}"[:201]
 
         room_items = getattr(quote, "itemized_rooms", [])
         total_rooms_requested = sum(r.room_quantity for r in room_items) if room_items else 1
@@ -803,6 +815,10 @@ class BookingOperationEngine:
                     rate_plan_code=rate_plan,
                     guest_phone=phone,
                     guest_email=email,
+                    special_requests=(
+                        "TEST BOOKING - DELETE. Paid with a Prommt TEST payment, no real money taken."
+                        if production_prommt_test else None
+                    ),
                     idempotency_key=f"opera_{record.operation_id}",
                 )
                 # Hash only non-personal request fields; guest details never enter a step record.
@@ -1126,7 +1142,9 @@ class BookingOperationEngine:
         environment = str(environment or "").strip().lower()
         if payment_doc.get("environment") not in {None, environment}:
             raise ValueError("payment environment does not match the booking environment")
-        is_test = payment_doc.get("is_test") is True
+        # A production booking paid in Prommt TEST mode is a real OPERA/BRS booking, so the guest
+        # gets the normal confirmation email (owner decision 2026-12-01).
+        is_test = payment_doc.get("is_test") is True and payment_doc.get("prommt_mode") != "TEST"
         run_id = payment_doc.get("simulation_run_id") if is_test else None
         if len(round_ids) != len(golf_rounds) or len(booking_ids) != len(golf_rounds):
             raise ValueError("golf readback does not cover every accepted round")

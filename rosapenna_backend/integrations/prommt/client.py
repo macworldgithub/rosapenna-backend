@@ -103,19 +103,22 @@ class PrommtClient:
         return self._create_verified_link(request, "TEST")
 
     def create_live_checkout_link(self, request: PrommtCreatePaymentRequest) -> PrommtPaymentRequestResponse:
-        """Create a real deposit link and verify the exact request appears in Prommt LIVE.
+        """Create a deposit link in production and record the mode the Prommt account is in.
 
-        Refuses before any network call unless live_ready(). If Prommt does not list the new
-        request under mode=LIVE (for example the account is in TEST), the link is withheld.
+        Refuses before any network call unless live_ready(). The TEST/LIVE switch lives on the
+        Prommt website: the request is looked up under mode=LIVE, then mode=TEST, and the mode
+        that lists it is returned as prommt_mode. If neither lists it, the link is withheld.
         """
         if not self.live_ready():
             raise PrommtError("Prommt live checkout is unavailable.", status_code=503)
-        return self._create_verified_link(request, "LIVE")
+        return self._create_verified_link(request, ("LIVE", "TEST"))
 
-    def _create_verified_link(self, request: PrommtCreatePaymentRequest, mode: str) -> PrommtPaymentRequestResponse:
+    def _create_verified_link(self, request: PrommtCreatePaymentRequest, modes) -> PrommtPaymentRequestResponse:
         origin = self.ORIGIN
         key = self.settings.api_key.get_secret_value().strip()
-        if mode not in {"TEST", "LIVE"} or not key or request.currency != "EUR" or not request.external_id:
+        modes = (modes,) if isinstance(modes, str) else tuple(modes)
+        mode = "/".join(modes)
+        if not modes or any(m not in {"TEST", "LIVE"} for m in modes) or not key or request.currency != "EUR" or not request.external_id:
             raise PrommtError("Prommt checkout is unavailable.", status_code=503)
 
         opener = urllib.request.build_opener(_NoRedirect())
@@ -143,12 +146,17 @@ class PrommtClient:
 
         try:
             created = PrommtPaymentRequestResponse.model_validate(call("/paymentrequests", json.dumps(payload).encode()))
-            records = call(f"/paymentrequests?mode={mode}").get("content", [])
-            matching_records = [
-                record for record in records
-                if isinstance(record, dict) and record.get("id") == created.resource_id
-                and record.get("externalId") == request.external_id
-            ]
+            matching_records, found_mode = [], None
+            for candidate in modes:
+                records = call(f"/paymentrequests?mode={candidate}").get("content", [])
+                matching_records = [
+                    record for record in records
+                    if isinstance(record, dict) and record.get("id") == created.resource_id
+                    and record.get("externalId") == request.external_id
+                ]
+                if len(matching_records) == 1:
+                    found_mode = mode = candidate
+                    break
             if len(matching_records) != 1:
                 raise PrommtError(f"Prommt did not verify this request as {mode}. The link was withheld.")
             record = matching_records[0]
@@ -169,7 +177,7 @@ class PrommtClient:
                 or parts.password is not None
             ):
                 raise PrommtError("Prommt did not return a valid hosted payment link.")
-            return created.model_copy(update={"payment_url": url})
+            return created.model_copy(update={"payment_url": url, "prommt_mode": found_mode})
         except PrommtError:
             raise
         except urllib.error.HTTPError as err:

@@ -226,12 +226,11 @@ class PackagePricingService:
         """Find the saved Prommt deposit. TEST and LIVE records never match each other."""
         if self.payments_collection is None:
             return None
-        scope = {
-            **identifier,
-            "evidence_source": "prommt",
-            "is_test": not self._live_deposits(),
-            "purpose": "deposit",
-        }
+        scope = {**identifier, "evidence_source": "prommt", "purpose": "deposit"}
+        if not self._live_deposits():
+            scope["is_test"] = True
+        # In production the Prommt account mode (set on the Prommt website) decides TEST or LIVE per
+        # deposit, so both are found here; the event mode is checked against the saved deposit below.
         matches = list(self.payments_collection.find(scope).limit(2))
         if len(matches) > 1:
             raise ValueError("Prommt TEST deposit identity is ambiguous.")
@@ -247,6 +246,8 @@ class PackagePricingService:
             return None
         if event.external_id is not None and event.external_id != payment.get("booking_reference"):
             raise ValueError("Prommt TEST event does not match the booking.")
+        if self._live_deposits() and event.mode != ("TEST" if payment.get("is_test") is True else "LIVE"):
+            raise ValueError("Prommt event mode does not match the saved deposit.")
         return self._verify_prommt_test_deposit(payment, event_id=event.event_id)
 
     def reconcile_prommt_test_payment(self, payment_id: str) -> Optional[dict]:
@@ -286,7 +287,7 @@ class PackagePricingService:
             payment.pop("_id", None)
             return payment
 
-        if payment.get("is_test") is True:
+        if payment.get("is_test") is True and not self._live_deposits():
             details = self.prommt_client.get_test_payment_details(resource_id)
         else:
             if not self._live_deposits():
@@ -1189,7 +1190,9 @@ class PackagePricingService:
                 "reserves_inventory": False,
                 "created_at": now_str,
                 "evidence_source": "prommt",
-                "is_test": not is_prommt_live,
+                # Production: the Prommt account mode decides. TEST deposits still book live OPERA and BRS.
+                "is_test": (prommt_resp.prommt_mode != "LIVE") if is_prommt_live else True,
+                "prommt_mode": prommt_resp.prommt_mode if is_prommt_live else "TEST",
             }
 
         payment_doc["additional_guests"] = [

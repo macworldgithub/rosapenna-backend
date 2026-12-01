@@ -48,6 +48,8 @@ class PrommtPaymentRequestResponse(BaseModel):
     status: str = Field(default="CREATED")
     message: Optional[str] = None
     payment_url: Optional[str] = Field(default=None, alias="url")
+    # Mode Prommt listed the request under (TEST or LIVE). Set by the verified link flow.
+    prommt_mode: Optional[str] = None
 
 
 class PrommtPaymentLinkResponse(BaseModel):

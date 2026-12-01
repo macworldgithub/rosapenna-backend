@@ -165,9 +165,11 @@ async def handle_prommt_webhook(
         event = PrommtWebhookPayload.model_validate_json(body)
     except ValidationError:
         raise HTTPException(status_code=400, detail="Invalid Prommt event.") from None
-    expected_mode = "LIVE" if live else "TEST"
-    if event.mode != expected_mode or event.type != "PAYMENT_REQUEST":
-        raise HTTPException(status_code=400, detail=f"Only Prommt {expected_mode} payment requests are accepted.")
+    # Production accepts both modes: the Prommt account mode is switched on the Prommt website.
+    # The event mode must still match the saved deposit (checked in apply_prommt_test_payment).
+    allowed_modes = {"LIVE", "TEST"} if live else {"TEST"}
+    if event.mode not in allowed_modes or event.type != "PAYMENT_REQUEST":
+        raise HTTPException(status_code=400, detail="Only Prommt payment requests are accepted.")
     if (event.external_id or "").startswith("BAL:"):
         return {"status": "ignored"}  # balance payments use /payments/prommt/events
     if not client.verify_timestamp(event.timestamp):

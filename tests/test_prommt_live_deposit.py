@@ -55,6 +55,7 @@ def _routes(listed_mode="LIVE", amount=360.0):
     return {
         "/paymentrequests": {"resourceId": "pr_9", "url": "https://pay.prommt.com/link/pr_9"},
         "/paymentrequests?mode=LIVE": {"content": [record] if listed_mode == "LIVE" else []},
+        "/paymentrequests?mode=TEST": {"content": [record] if listed_mode == "TEST" else []},
     }
 
 
@@ -84,16 +85,25 @@ class LiveDepositClientTests(unittest.TestCase):
              patch.object(prommt_client_module.urllib.request, "build_opener", lambda *a: opener):
             created = PrommtClient(_live_settings()).create_live_checkout_link(_request())
         self.assertEqual(created.payment_url, "https://pay.prommt.com/link/pr_9")
+        self.assertEqual(created.prommt_mode, "LIVE")
         self.assertEqual([c[1] for c in opener.calls], [
             "https://gw.prommt.com/api/v1/paymentrequests",
             "https://gw.prommt.com/api/v1/paymentrequests?mode=LIVE",
         ])
 
-    def test_link_withheld_when_account_is_not_live(self):
+    def test_account_in_test_mode_returns_test_link(self):
+        # The TEST/LIVE switch is on the Prommt website; production follows it.
         opener = _FakeOpener(_routes(listed_mode="TEST"))
         with patch("rosapenna_backend.config.settings", PROD), \
              patch.object(prommt_client_module.urllib.request, "build_opener", lambda *a: opener):
-            with self.assertRaisesRegex(PrommtError, "LIVE. The link was withheld"):
+            created = PrommtClient(_live_settings()).create_live_checkout_link(_request())
+        self.assertEqual(created.prommt_mode, "TEST")
+
+    def test_link_withheld_when_neither_mode_lists_request(self):
+        opener = _FakeOpener(_routes(listed_mode="NONE"))
+        with patch("rosapenna_backend.config.settings", PROD), \
+             patch.object(prommt_client_module.urllib.request, "build_opener", lambda *a: opener):
+            with self.assertRaisesRegex(PrommtError, "LIVE/TEST. The link was withheld"):
                 PrommtClient(_live_settings()).create_live_checkout_link(_request())
 
     def test_link_withheld_on_amount_mismatch(self):
@@ -165,13 +175,16 @@ class LiveDepositServiceTests(unittest.TestCase):
         self.assertEqual(calls, ["pr_9"])
         self.assertEqual((paid["status"], paid["transaction_id"]), ("verified_paid", "tx_live"))
 
-        # A TEST record can never be promoted while the service runs in live mode.
+        # Production with the Prommt account in TEST mode: the TEST deposit is verified through the
+        # production lookup (never the isolated TEST profile) and must match the saved amount.
         db["package_payments"].insert_one({
-            "payment_id": "pay_t", "booking_reference": "RSP-2", "quote_id": "QTE-2", "prommt_request_id": "pr_t",
-            "evidence_source": "prommt", "is_test": True, "purpose": "deposit", "amount": "1.00",
-            "currency": "EUR", "status": "unpaid",
+            "payment_id": "pay_t", "booking_reference": "RSP-1", "quote_id": "QTE-2", "prommt_request_id": "pr_t",
+            "evidence_source": "prommt", "is_test": True, "prommt_mode": "TEST", "purpose": "deposit",
+            "amount": "360.00", "currency": "EUR", "status": "unpaid",
         })
-        self.assertIsNone(svc.reconcile_prommt_test_payment("pay_t"))
+        paid_test = svc.reconcile_prommt_test_payment("pay_t")
+        self.assertEqual(calls, ["pr_9", "pr_t"])
+        self.assertEqual(paid_test["status"], "verified_paid")
 
 
 if __name__ == "__main__":

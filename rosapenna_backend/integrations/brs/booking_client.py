@@ -132,6 +132,7 @@ class BrsBookingClient:
         lead_guest: Optional[Dict[str, Any]] = None,
         *,
         staff_players: Sequence[str] | None = None,
+        reservation_name: str | None = None,
     ) -> BrsRoundWriteResult:
         """Create a new tee time round record linked to a booking intent.
 
@@ -154,6 +155,7 @@ class BrsBookingClient:
         reference = book_staff_tee_time(
             storage_state, course_id=request.course_id, day=request.date,
             at=dt.time.fromisoformat(request.time), players=staff_players,
+            reservation_name=reservation_name,
             credentials=(self.settings.staff_username, self.settings.staff_password) if storage_state is None else None,
         )
         return BrsRoundWriteResult(
