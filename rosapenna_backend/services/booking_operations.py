@@ -815,10 +815,13 @@ class BookingOperationEngine:
                     rate_plan_code=rate_plan,
                     guest_phone=phone,
                     guest_email=email,
-                    special_requests=(
+                    special_requests=" ".join(note for note in (
                         "TEST BOOKING - DELETE. Paid with a Prommt TEST payment, no real money taken."
-                        if production_prommt_test else None
-                    ),
+                        if production_prommt_test else None,
+                        # Winter EUR 0 room (no stay-play price loaded in OPERA): staff set the price.
+                        "WINTER RATE - SET ROOM PRICE. Booked online at EUR 0 room rate."
+                        if Decimal(hotel_subtotal or "0") == 0 else None,
+                    ) if note) or None,
                     idempotency_key=f"opera_{record.operation_id}",
                 )
                 # Hash only non-personal request fields; guest details never enter a step record.
