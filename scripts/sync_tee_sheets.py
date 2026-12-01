@@ -18,6 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from pymongo.errors import PyMongoError  # noqa: E402
+
 from rosapenna_backend.database import connect_database  # noqa: E402
 from rosapenna_backend.integrations.brs.tee_sheet import (  # noqa: E402
     COURSES,
@@ -32,10 +34,21 @@ def fetch_with_retry(reader, day, course_id, attempts=3):
     for attempt in range(1, attempts + 1):
         try:
             return reader.fetch(str(day), course_id)
-        except BrsIntegrationError:
+        except (BrsIntegrationError, OSError):  # OSError: timeouts and dropped connections
             if attempt == attempts:
                 raise
             time.sleep(5 * attempt)  # BRS may rate-limit a fast run
+
+
+def save_with_retry(cache, day, course_id, data, attempts=4):
+    """A slow link to MongoDB Atlas can time out one write; retry before giving up on that day."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return cache.save(str(day), course_id, data)
+        except PyMongoError:
+            if attempt == attempts:
+                raise
+            time.sleep(3 * attempt)
 
 
 def main():
@@ -60,10 +73,12 @@ def main():
                 day = today + timedelta(days=offset)
                 for course_id in COURSES:
                     try:
-                        cache.save(str(day), course_id, fetch_with_retry(reader, day, course_id))
+                        save_with_retry(cache, day, course_id, fetch_with_retry(reader, day, course_id))
                         saved += 1
                     except BrsIntegrationError as exc:
                         failed.append(f"{day} course {course_id}: {exc.message}")
+                    except (OSError, PyMongoError) as exc:
+                        failed.append(f"{day} course {course_id}: {type(exc).__name__}")
                     time.sleep(args.delay)
                 if offset % 10 == 9:
                     print(f"  ...{offset + 1}/{args.days} days, {saved} saved, {len(failed)} failed")

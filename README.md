@@ -83,6 +83,25 @@ Once running, access the service:
 
 ---
 
+## Tee-Sheet Sync (local scheduler)
+
+BRS blocks the production server, so tee times are copied from a local PC into the production database. The server reads them when `BOOKING_TEESHEET_SOURCE=database`.
+
+```powershell
+# Run once (180 days x 3 courses, about 10 minutes)
+powershell -File scripts\sync_tee_sheets.ps1
+
+# Daily task at 10:00 (Windows Task Scheduler)
+schtasks /Create /F /TN "Rosapenna Tee Sheet Sync" /SC DAILY /ST 10:00 /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Data\Mustafa\Neximet\rospaenna\rosapenna-backend\scripts\sync_tee_sheets.ps1"
+
+# Check the last run (Last Result 0 = success)
+schtasks /Query /TN "Rosapenna Tee Sheet Sync" /V /FO LIST | Select-String "Last Run Time|Last Result|Next Run Time"
+```
+
+Run log: `logs/tee_sheet_sync.log`. Each run is also saved in the `tee_sheet_refresh_runs` collection.
+
+---
+
 ## Running Tests
 
 ```bash
